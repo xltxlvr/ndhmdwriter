@@ -1,6 +1,6 @@
 ---
 title: ndhmdWriter 사용자 설명서 (참조편) — 초고
-author: ndhmdWriter 0.15.2 기준
+author: ndhmdWriter 0.15.3 기준
 toplevel: chapter
 setup: [articlelike.nmd,defaultnoto.nmd]
 classoption+: chapter
@@ -1473,11 +1473,15 @@ ndhmd4tex 0.22부터 원고에 ` ```external tool=도구이름, caption=…, lab
   \texttt{✗ 실패   URL   — 첫줄} & 받기 실패 \\
   \texttt{✓ 준비됨   src   [상대경로]   (N곳)} & 컴파일 가능(\texttt{.\allowbreak{}pdf .\allowbreak{}png .\allowbreak{}jpg .\allowbreak{}jpeg .\allowbreak{}eps .\allowbreak{}ps .\allowbreak{}bmp .\allowbreak{}mps}) \\
   \texttt{△ 변환 필요   src   [상대경로]   →  이름-\allowbreak{}확장자.\allowbreak{}png   (N곳)} & \texttt{.\allowbreak{}tif .\allowbreak{}tiff .\allowbreak{}webp .\allowbreak{}gif}. 옆에 \texttt{이름-\allowbreak{}확장자.\allowbreak{}png}(예: \texttt{a.\allowbreak{}webp} → \texttt{a-\allowbreak{}webp.\allowbreak{}png})가 없으면 변환이 필요하다 \\
-  \texttt{✗ LaTeX이 못 받는 형식   src   [상대경로]   (N곳)} & \texttt{.\allowbreak{}svg .\allowbreak{}svgz .\allowbreak{}ai .\allowbreak{}psd} \\
+  \texttt{△ 컴파일 때 PDF로 변환됨(도구)   src   [상대경로]   →  이름-\allowbreak{}svg.\allowbreak{}pdf   (N곳)} & \texttt{.\allowbreak{}svg .\allowbreak{}svgz}인데 변환본이 아직 없고 변환 도구(inkscape · rsvg-convert · ImageMagick)가 있음. ndhmd4tex 0.29가 컴파일 때 옆에 만든다. ``준비됨''으로 센다 \\
+  \texttt{✗ SVG 변환 도구 없음 — …   src   [상대경로]   (N곳)} & \texttt{.\allowbreak{}svg .\allowbreak{}svgz}인데 변환본도 도구도 없음 \\
+  \texttt{✗ LaTeX이 못 받는 형식   src   [상대경로]   (N곳)} & \texttt{.\allowbreak{}ai .\allowbreak{}psd} \\
   \texttt{? 확인 필요   …} & 그 밖의 확장자 \\
   \texttt{✗ 찾지 못함   src} & 경로를 해석할 수 없음 \\
 \bottomrule
 \end{tblr}
+
+**SVG**(0.15.3, ndhmd4tex 0.29.0): 컴파일러가 SVG를 외부 도구로 PDF(ImageMagick은 PNG)로 바꿔 원본 옆에 `이름-svg.pdf`로 두고, 변환본이 원본보다 새것이면 다시 만들지 않는다(원본은 건드리지 않는다). 앱은 변환을 하지 않고 변환본과 도구가 있는지만 본다 — 도구는 PATH 외에 Homebrew·`/Applications/Inkscape.app`·Windows의 Program Files를 찾는다. mapping의 `svg: off`나 `svg_tools`로 바꾼 설정은 앱이 읽지 않으므로 이 점검은 기본값(auto, inkscape → rsvg-convert → magick)을 전제로 한다. 첫 변환은 inkscape가 느릴 수 있어 조판 미리보기(F6)의 첫 갱신이 그만큼 더 걸린다(그 뒤로는 캐시).
 
 아래 요약: `그림 N개 중 컴파일 준비됨 M개 · 원격 미수신 K개 · 변환 필요 L개`. 버튼:
 

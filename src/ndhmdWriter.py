@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.15.2"
+__version__ = "0.15.3"
 
 from contextlib import contextmanager
 
@@ -535,7 +535,9 @@ FOOTNOTE_DEF_RE = re.compile(r"^\[\^([A-Za-z0-9_\-가-힣]+)\]:\s?(.*)$")
 
 INCLUDE_RE = re.compile(r"(?<!`)\{\{([^{}\n]+?)\}\}(?!`)")
 INLINE_CODE_RE = re.compile(r"`([^`\n]+)`")
-INLINE_MATH_RE = re.compile(r"(\$[^$\n]+?\$|\\\([^)]*?\\\))")
+# 앞의 `\\$` 는 원문에 직접 쓴 이스케이프된 달러(리터럴 $)로, 수식 구분자로 세지 않고 그대로 통과시킨다
+# (ndhmd4tex 0.28 이상과 같다). 수식 안의 `\\$` 도 닫는 `$` 로 세지 않는다.
+INLINE_MATH_RE = re.compile(r"(\\\$|\$(?:[^$\n\\]|\\.)+?\$|\\\([^)]*?\\\))")
 FIGURE_RE = re.compile(
     r"!\[((?:[^\[\]]|\[[^\[\]]*\])*)\]\(([^)\s]+)\)"
     r"(?:\{((?:[^{}]|\{[^{}]*\})*)\})?")
@@ -1423,6 +1425,11 @@ class NdhmdHighlighter(QSyntaxHighlighter):
         for rx, f in simple:
             for m in rx.finditer(text, pos):
                 if any(protected[i] for i in range(m.start(), m.end())):
+                    continue
+                if rx is INLINE_MATH_RE and m.group(0) == "\\$":
+                    # 리터럴 달러 — 수식이 아니니 칠하지 않되, 뒤의 `$` 와 짝지어지지 않게 막아 둔다.
+                    for i in range(m.start(), m.end()):
+                        protected[i] = 1
                     continue
                 self.setFormat(m.start(), m.end() - m.start(), f)
                 if rx in opaque:
@@ -5624,6 +5631,8 @@ class PreviewScanner:
                                  line_start, line_end, caption="")
 
         for m in INLINE_MATH_RE.finditer(line):
+            if m.group(0) == "\\$":
+                continue
             if m.start() <= rel <= m.end():
                 return PreviewTarget("math", m.group(0),
                                      line_start + m.start(),
@@ -8524,9 +8533,79 @@ class FetchTask(QRunnable):
 # --fetch-images 를 아예 안 넘겨도 된다 — "네트워크는 항상 명시적 동의를
 # 거친다"는 원칙이 미리보기와 컴파일 양쪽에서 똑같이 유지된다.
 
+_SVG_EXT = (".svg", ".svgz")
+#: ndhmd4tex 0.29 가 SVG 를 PDF(magick 은 PNG)로 바꿀 때 시도하는 도구와 순서 — mapping 의 `svg_tools` 로 바뀔 수 있다.
+_SVG_TOOLS = ("inkscape", "rsvg-convert", "magick")
+_SVG_TOOL_DIRS = {
+    "inkscape": ["/Applications/Inkscape.app/Contents/MacOS", "/opt/homebrew/bin", "/usr/local/bin",
+                 "/snap/bin", "/usr/bin", "/opt/local/bin"],
+    "rsvg-convert": ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin"],
+    "magick": ["/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin", "/usr/bin"],
+}
+_SVG_WIN_GLOBS = {
+    "inkscape": ["Inkscape/bin/inkscape.exe", "Inkscape/bin/inkscape.com", "Inkscape/inkscape.exe"],
+    "rsvg-convert": ["*/rsvg-convert.exe", "*/bin/rsvg-convert.exe"],
+    "magick": ["ImageMagick*/magick.exe"],
+}
+
+
+def svg_tool_find(name: str) -> str | None:
+    """PATH 와 흔한 설치 위치에서 SVG 변환 도구를 찾는다(ndhmd4tex 의 find_external_tool 과 같은 자리).
+    Finder 에서 띄운 앱은 PATH 가 짧아 Homebrew·Inkscape.app 위치를 따로 본다."""
+    found = shutil.which(name)
+    if found:
+        return found
+    if os.name == "nt":
+        import glob
+        roots = [os.environ.get(k) for k in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "LOCALAPPDATA")]
+        if os.environ.get("LOCALAPPDATA"):
+            roots.append(os.path.join(os.environ["LOCALAPPDATA"], "Programs"))
+        for r in filter(None, roots):
+            for g in _SVG_WIN_GLOBS.get(name, []):
+                hits = sorted(glob.glob(os.path.join(r, g)))
+                if hits:
+                    return hits[-1]
+        return None
+    for d in _SVG_TOOL_DIRS.get(name, []):
+        for nm in ([name] + (["convert"] if name == "magick" else [])):
+            cand = os.path.join(d, nm)
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                return cand
+    return None
+
+
+def svg_converted_path(path: Path) -> Path | None:
+    """ndhmd4tex 가 만들어 둔 `<이름>-svg.pdf`(없으면 `.png`) 가 원본보다 새것이면 그 경로."""
+    stem = path.stem + path.suffix.replace(".", "-")
+    try:
+        mt = path.stat().st_mtime
+    except OSError:
+        return None
+    for ext in (".pdf", ".png"):
+        c = path.with_name(stem + ext)
+        try:
+            if c.is_file() and c.stat().st_size > 0 and c.stat().st_mtime >= mt:
+                return c
+        except OSError:
+            pass
+    return None
+
+
+def svg_tool_available() -> str | None:
+    for t in _SVG_TOOLS:
+        if svg_tool_find(t):
+            return t
+    return None
+
+
 def classify_local_image(path: Path) -> str:
-    """'ready' | 'needs_convert' | 'handoff' | 'unknown'."""
+    """'ready' | 'needs_convert' | 'svg_auto' | 'handoff' | 'unknown'.
+    svg_auto — SVG 인데 변환본이 아직 없지만 변환 도구가 있어 컴파일 때 ndhmd4tex 가 PDF 로 바꾼다(0.29)."""
     ext = path.suffix.lower()
+    if ext in _SVG_EXT:
+        if svg_converted_path(path) is not None:
+            return "ready"
+        return "svg_auto" if svg_tool_available() else "handoff"
     if ext in _HANDOFF_EXT:
         return "handoff"
     if ext in _CONVERTIBLE_EXT:
@@ -14941,6 +15020,13 @@ class ImageCheckDialog(QDialog):
             return f"✓ 준비됨   {src}   [{rel}]   ({n}곳)"
         if kind == "needs_convert":
             return f"△ 변환 필요   {src}   [{rel}]   →  {path.stem}{path.suffix.replace('.', '-')}.png   ({n}곳)"
+        if kind == "svg_auto":
+            tool = svg_tool_available() or ""
+            conv = path.stem + path.suffix.replace(".", "-")
+            return (f"△ 컴파일 때 PDF로 변환됨({tool})   {src}   [{rel}]   →  {conv}.pdf   ({n}곳)")
+        if kind == "handoff" and path.suffix.lower() in _SVG_EXT:
+            return (f"✗ SVG 변환 도구 없음 — inkscape·rsvg-convert·ImageMagick 중 하나를 설치하세요   "
+                    f"{src}   [{rel}]   ({n}곳)")
         if kind == "handoff":
             return f"✗ LaTeX이 못 받는 형식   {src}   [{rel}]   ({n}곳)"
         return f"? 확인 필요   {src}   [{rel}]   ({n}곳)"
@@ -14985,7 +15071,7 @@ class ImageCheckDialog(QDialog):
 
         ready = len(self.remote) - len(missing) + sum(
             1 for src in self.local_paths.values()
-            if src is not None and classify_local_image(src) == "ready")
+            if src is not None and classify_local_image(src) in ("ready", "svg_auto"))
         total = len(self.remote) + len(self.local_paths)
         self.summary.setText(
             f"그림 {total}개 중 컴파일 준비됨 {ready}개"
@@ -26227,6 +26313,8 @@ _UI_LANG = "ko"
 _HANGUL_RE = re.compile("[가-힣ㄱ-ㅎㅏ-ㅣ]")
 
 _EN = {
+    '△ 컴파일 때 PDF로 변환됨': '△ Converted to PDF at compile time',
+    '✗ SVG 변환 도구 없음 — inkscape·rsvg-convert·ImageMagick 중 하나를 설치하세요': '✗ No SVG converter — install one of inkscape, rsvg-convert or ImageMagick',
     '제목(#)마다': 'By heading (#)',
     '정규식에 일치하는 줄마다': 'At each line matching a regex',
     '번호 자릿수 맞추기 (-01, -001 …)': 'Zero-pad the numbers (-01, -001 …)',
