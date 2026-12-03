@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.15.3"
+__version__ = "0.15.4"
 
 from contextlib import contextmanager
 
@@ -6398,7 +6398,8 @@ def split_cli_args(text: str) -> list:
 
 
 def html_output_path(target: Path, args: list) -> Path:
-    """ndhmd2html 이 낼 파일. -o/--output 이 있으면 그것, 없으면 입력 이름 + .html(--xhtml 이면 .xhtml)."""
+    """ndhmd2html 이 낼 파일. -o/--output 이 있으면 그것, 없으면 입력 이름 + .html(--xhtml 이면 .xhtml,
+    --pdf(0.10.0)이면 .pdf — 이때 -o 는 PDF 의 경로다. 거치는 .pdf-tmp.html 은 변환기가 지운다)."""
     for k, a in enumerate(args):
         if a in ("-o", "--output") and k + 1 < len(args):
             o = Path(args[k + 1])
@@ -6406,6 +6407,8 @@ def html_output_path(target: Path, args: list) -> Path:
         if a.startswith("--output="):
             o = Path(a.split("=", 1)[1])
             return o if o.is_absolute() else target.parent / o
+    if "--pdf" in args:
+        return target.with_suffix(".pdf")
     return target.with_suffix(".xhtml" if "--xhtml" in args else ".html")
 
 
@@ -22750,7 +22753,8 @@ class MainWindow(QMainWindow):
         if cmd is None:
             return
         out = html_output_path(target, args)
-        self.statusBar().showMessage(f"{target.name} → HTML 변환 중…")
+        as_pdf = "--pdf" in args
+        self.statusBar().showMessage(f"{target.name} → {'HTML 거쳐 PDF' if as_pdf else 'HTML'} 변환 중…")
         proc = QProcess(self)
         proc.setWorkingDirectory(str(target.parent))
         proc.setProcessChannelMode(QProcess.MergedChannels)
@@ -22777,15 +22781,18 @@ class MainWindow(QMainWindow):
                 raw, lambda ext, t=target, a=args, oa=open_after: self._start_html(t, a, oa, ext)):
             return
         if proc.exitCode() != 0 or not out.exists():
-            ConsoleOutputDialog(self, "HTML 변환 실패", raw or "출력이 없습니다.").show()
-            self.statusBar().showMessage("HTML 변환 실패", 5000)
+            as_pdf = out.suffix.lower() == ".pdf"
+            ConsoleOutputDialog(self, "PDF 변환 실패" if as_pdf else "HTML 변환 실패",
+                                raw or "출력이 없습니다.").show()
+            self.statusBar().showMessage("PDF 변환 실패" if as_pdf else "HTML 변환 실패", 5000)
             return
         if target is not None and self.offer_bibharvest(
                 raw, args or [], lambda t=target, a=args, oa=open_after, ex=external:
                 self._start_html(t, a, oa, ex, True)):
             return
         self._last_html = out
-        self.statusBar().showMessage(f"HTML 변환 완료 — {out.name}", 8000)
+        self.statusBar().showMessage(
+            f"{'HTML 거친 PDF' if out.suffix.lower() == '.pdf' else 'HTML'} 변환 완료 — {out.name}", 8000)
         if any(l.startswith(("경고", "알림")) for l in raw.splitlines()):
             ConsoleOutputDialog(self, "HTML 변환 — 알림", raw).show()
         if open_after:
@@ -22801,6 +22808,8 @@ class MainWindow(QMainWindow):
             return
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(out))):
             QMessageBox.warning(self, "HTML 열기", f"{out.name} 을(를) 열지 못했습니다.")
+
+    # (--pdf 로 만든 PDF 도 같은 길로 열린다: 시스템 기본 앱이 연다.)
 
     def run_compile(self, scope: str = "book"):
         """scope: 'book' — 책 최상위(포함을 다 펼친 전체),

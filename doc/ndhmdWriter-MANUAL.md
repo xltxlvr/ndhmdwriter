@@ -1,6 +1,6 @@
 ---
 title: ndhmdWriter 사용자 설명서 (참조편) — 초고
-author: ndhmdWriter 0.15.3 기준
+author: ndhmdWriter 0.15.4 기준
 toplevel: chapter
 setup: [articlelike.nmd,defaultnoto.nmd]
 classoption+: chapter
@@ -1536,6 +1536,8 @@ ndhmd4tex 0.22부터 원고에 ` ```external tool=도구이름, caption=…, lab
 - 기본 MathJax는 CDN 주소라 **오프라인**에서는 수식이 보이지 않는다(`--no-mathjax` 또는 `--mathjax URL`).
 - 주석 안의 `{{}}`는 포함이 아니며 ndhmd4tex와 같다. `tex` 펜스·`tabular`는 HTML에서 생략된다.
 - **문헌 목록(`--bibharvest`).** front matter에 `bibliography:`가 있고 `.bbl`이 biber 형식이면, ndhmd2html은 `bbl2bibitem.lua`가 만든 `<이름>-thebib.tex`를 읽어 목록을 만든다. 이 파일이 없거나 `.bbl`보다 오래되면 변환 경고에 그 사실이 나오는데, 앱은 변환이 끝난 뒤 `문헌 목록 준비` 창으로 **`--bibharvest`를 주고 다시 변환할지** 묻는다(`준비하고 다시 변환`/`그대로 두기`). 이는 texlua로 스크립트를 돌리며 이전 컴파일이 만든 `<이름>.tex`가 있어야 한다. 옵션 칸에 `--bibharvest`를 직접 적어 두면 묻지 않는다. 환경설정의 `HTML 변환 때마다 biber 문헌 목록을 새로 준비`를 켜면 늘 주지만 변환마다 다시 만들므로 느릴 수 있다. 시험은 가짜 ndhmd2html로 묻기·다시 변환·직접 적은 경우·환경설정 동작만 했고, 실제 `bbl2bibitem.lua` 실행은 확인하지 못했다.
+
+- **`--pdf`로 TeX 없이 PDF**(ndhmd2html 0.10.0, 0.15.4). 옵션에 `--pdf`(필요하면 `--paper A5`, `--margin "20mm"`)를 적으면 HTML을 거쳐 헤드리스 Chrome/Edge/Chromium(또는 playwright)으로 PDF를 만든다. 앱은 이때 결과 파일을 `.html`이 아니라 `.pdf`로 보고, 끝나면 시스템 PDF 뷰어로 연다(상태줄 `HTML 거친 PDF 변환 완료`). **주의:** `-o`를 주지 않으면 PDF 이름이 `<원고>.pdf`라서, TeX 컴파일이 만든 같은 이름의 PDF를 덮어쓴다. 둘 다 두려면 `-o 이름-web.pdf`를 같이 적는다. 쪽·간격 매크로는 옮기지만 TeX 조판과 모양이 같지는 않다(수식은 MathJax 로딩이 안 되면 글자 그대로 나온다).
 
 ## 작업공간 청소 {#sec:clean}
 
