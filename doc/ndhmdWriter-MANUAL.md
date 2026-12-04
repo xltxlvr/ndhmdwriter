@@ -1,6 +1,6 @@
 ---
 title: ndhmdWriter 사용자 설명서 (참조편) — 초고
-author: ndhmdWriter 0.15.4 기준
+author: ndhmdWriter 0.16.0 기준
 toplevel: chapter
 setup: [articlelike.nmd,defaultnoto.nmd]
 classoption+: chapter
@@ -289,7 +289,7 @@ compileoption: --missingchar
 \toprule
   구역 & 내용 & 기본 & 클릭 \\
 \midrule
-  \texttt{컴파일 참고 (N)} & 최상위의 컴파일 참고 파일(\texttt{ksruncltex\_\allowbreak{}missingchar.\allowbreak{}txt}), 모든 \texttt{.sty}·\texttt{.cls}, 컴파일되지 않은 \texttt{.tex}(\ref{sec:compile-notes}절). 컴파일 참고 파일이 있으면 머리글에 \texttt{⚠}·경고색 & 펼침 & \textbf{내용을 훑어본다}(별도 창) \\
+  \texttt{컴파일 참고 (N)} & 최상위의 컴파일 참고 파일(\texttt{ksruncltex\_\allowbreak{}missingchar.\allowbreak{}txt}), 모든 \texttt{.sty}·\texttt{.cls}, 컴파일되지 않은 \texttt{.tex}, Typst 꾸밈·스타일 \texttt{.typ}(\ref{sec:compile-notes}절). 컴파일 참고 파일이 있으면 머리글에 \texttt{⚠}·경고색 & 펼침 & \textbf{내용을 훑어본다}(별도 창) \\
   \texttt{부속 파일 (N)} & 최상위의 \texttt{.\allowbreak{}yaml} \texttt{.\allowbreak{}yml} \texttt{.\allowbreak{}bib} (거르기가 적용됨) & 펼침 & 편집창에서 연다 \\
   \texttt{자료 창고 (N)} & \texttt{\_assets/\allowbreak{}} 안의 모든 파일(재귀) & 펼침 & 아무 일 없음 — 우클릭으로만 \\
   \texttt{폴더이름/\allowbreak{} (N)} & 하위 폴더 하나당 한 구역(재귀, 확장자 불문) & 접힘 & 아무 일 없음 — 우클릭으로만 \\
@@ -307,6 +307,7 @@ ksruncltex 최신판(rev5)의 `--missingchar`는 작업 폴더에 `ksruncltex_mi
 - **내용을 본다.** 항목을 **한 번 클릭**하면 편집창에 띄우지 않고 별도 창으로 내용을 훑어본다([#sec:peek]절, 읽기 전용). 우클릭: `훑어보기…` · `시스템 편집기로 열기` · `파일명 복사` · `탐색기에서 보기` · `삭제…`(확인 뒤 삭제, 다음 컴파일에서 필요하면 다시 만들어진다).
 - **`.sty`·`.cls`와 "컴파일되지 않은 `.tex`"도 이 구역에 보인다**(0.4.119, `.cls`는 0.5beta12). 작업공간 **최상위**의 모든 `.sty`·`.cls` 파일, 그리고 같은 이름의 원고(`.md` `.nmd` `.mmd` `.txt`)도 같은 이름의 `.pdf`도 없는 `.tex`(손으로 쓴 조각이나 남의 tex)가 항목으로 나온다. 원고에서 변환된 `.tex`나 컴파일해서 `.pdf`가 있는 `.tex`는 나오지 않는다. 구역 머리글의 `⚠`와 경고색은 컴파일 참고 파일이 있을 때만 붙는다. 이 파일들의 우클릭은 `훑어보기…` · `시스템 편집기로 열기`(그 확장자에 연결된 프로그램) · `파일명 복사` · `탐색기에서 보기`이며, 사용자의 파일이므로 앱에서 지우는 항목은 없다(`삭제…`는 `ksruncltex_missingchar.txt`에만 있다).
 - 컴파일 참고 파일은 이름이 `ksruncltex_missingchar.txt`인 작업공간 **최상위** 파일만 해당한다. 같은 이름이 하위 폴더에 있으면 그 폴더 구역에서 보인다. 파일 내용의 형식은 앱이 해석하지 않는다(있는 그대로 보여 준다).
+- **Typst `.typ`도 이 구역에 보인다**(0.15.6). 작업공간 **최상위**의 `.typ` 중 사람이 고치는 것 — `<원고>-typst_style.typ`(꾸밈 파일)과 직접 둔 공용 스타일(`mybook.typ` 등) — 이 나온다. ndhmd2typst가 매번 새로 쓰는 `ndhmd.typ`와, 같은 이름의 원고가 있는 `<원고>-typst.typ`(변환 결과)는 `.tex` 산출물처럼 나오지 않는다. 우클릭 메뉴와 `삭제…` 없음은 `.sty`와 같고, 편집창에서 직접 편집하지는 않는다(Typst 문법은 칠하지 않는다). 작업공간 청소는 Typst 산출물을 아직 다루지 않는다.
 
 ### 거르기 {#sec:drawer-filter}
 
@@ -944,6 +945,18 @@ Qt 표준 항목(실행 취소·다시 실행·잘라내기·복사·붙여넣�
 - **환경설정.** `최근 입력한 한자 우선`: 같은 읽기 후보 중 최근에 고른 것을 앞세운다. `한글 병기`: 國家(국가)처럼 한자 뒤에 읽기를 괄호로 덧붙인다. `한자 병기`: 국가(國家)처럼 원래 한글을 두고 한자를 괄호로 덧붙인다(훈음은 `노래 가(歌)`). 두 병기는 함께 켜지지 않고(하나를 켜면 다른 하나가 꺼진다), 기호에는 적용되지 않는다.
 - **사전.** `hanja.txt`와 `mssymbol.txt`(libhangul, BSD 라이선스)가 `ndhmdWriter.py`(또는 실행 파일) 곁에 있어야 하며, 처음 쓸 때 DB(`hanja_dict.db`)를 한 번 만든다(몇 초 이내). 최근 입력 기록은 별도 파일(`hanja_user.db`)이며 같은 폴더에 둔다. **저장 위치:** Windows는 exe(소스로 실행하면 `ndhmdWriter.py`)가 있는 폴더 — 쓸 수 없는 폴더면 `%APPDATA%\ndhmdWriter\hanja` —, macOS는 `~/Library/ndhmd4tex/`, Linux는 `~/.config/ndhmd4tex/`. 사전을 다시 만들려면 `hanja_dict.db`를 지우면 된다. `hanja_core.py`도 곁에 있어야 한다.
 
+### 사용자 한자 사전 {#sec:hanja-custom}
+ 
+libhangul 사전에 없는 한자어, 특히 **고유명사**(인명·지명 등)를 사용자가 등록해 F9 후보에 쓰는 사전이다(0.16.0). **[도구 ▶ 사용자 한자 사전…]** 또는 편집창 우클릭 메뉴의 `사용자 한자 사전…`으로 연다. 등록·수정·삭제·전체 삭제가 있다. 항목을 두 번 누르거나 Enter를 누르면 수정, Delete는 삭제이며, 위 칸으로 한글·한자·메모를 검색한다.
+ 
+- **별도 파일.** 항목은 `hanja_custom.json`(`hanja_dict.db`·`hanja_user.db`와 같은 폴더, 위치는 위 `사전` 항목과 같다)에 따로 저장된다. 사전 DB를 다시 만들어도 지워지지 않으며, 일반 JSON이라 백업·옮기기가 쉽다. 저장은 바로 되고 F9에도 곧바로 반영된다. 다른 곳에서 파일을 고쳤으면 `다시 읽기`(F9는 알아서 다시 읽는다).
+- **F9 후보 순서.** 같은 읽기에서는 **사용자 사전이 libhangul보다 먼저** 나오고, 사용자 항목끼리는 목록의 위쪽(등록 순서)이 먼저다. 후보의 뜻풀이 자리에 `사용자 사전`(메모가 있으면 `사용자 사전 — 메모`)이 보인다. 낱말 앞쪽부터 가장 긴 접두부터 찾는 F9의 규칙은 그대로라서, `홍길동입니다`에서 `홍길동`을 등록해 두었다면 `홍길동`의 후보가 맨 먼저 나온다(더 짧은 `홍`의 사용자 항목이 더 긴 사전 항목보다 앞서지는 않는다). `최근 입력한 한자 우선`을 켜도 사용자 항목은 사전 항목보다 앞이다.
+- **거꾸로(한자 → 음)도 쓴다.** 등록한 한자(`洪吉童`)를 선택하고 F9를 누르면 사용자 사전의 읽기(`홍길동`)가 먼저 나온다.
+- **등록 창에서 F9.** 등록·수정 창의 **한자 칸**에서 `F9`(또는 `Ctrl+\`)를 누르면 커서 앞의 한글이 한자로 바뀐다. 후보는 편집창과 같다(사용자 사전 → libhangul). 한자 칸이 비어 있는 채로 처음 들어가면 한글 칸의 글을 옮겨 주므로, `홍`에서 F9 → 洪, `길동`을 `길`에서 F9 → 吉, `동`에서 F9 → 童처럼 이어서 조합하면 `洪吉童`이 된다. 한자 칸의 글은 직접 입력해도 된다.
+- **규칙.** 한글 칸에는 한글(음절·자모)과 공백만 쓴다. 같은 `한글 + 한자` 쌍은 한 번만 등록되고, 같은 한글에 한자를 여럿 둘 수 있다. 한자 칸은 한자가 아닌 글자가 섞여도 받는다(검사하지 않는다). 조합 중인 글자는 F9를 누를 때 먼저 확정한다.
+- **전체 삭제**는 한 번 확인하고(기본 `아니오`) 되돌릴 수 없다. 파일이 깨졌으면 목록 아래에 이유를 보이고, 다음 저장 때 깨진 파일을 `hanja_custom.json.broken`으로 남긴 뒤 새로 쓴다.
+- `hanja_core.py` 0.4.0 이상이 필요하다(앱과 같은 폴더). 옛 `hanja_core.py`면 F9는 그대로 되고 이 사전만 없다.
+
 ## 카드 보기 {#sec:cards}
 
 원고마다 **시놉시스 카드** 한 장씩을 코르크보드처럼 늘어놓고 보는 창이다(0.4.153). **[도구 ▶ 카드 보기(시놉시스)…]** `Ctrl+Alt+V`. 파일이 하나라도 열려 있어야 한다.
@@ -1390,6 +1403,7 @@ ndhmd4tex 0.22부터 원고에 ` ```external tool=도구이름, caption=…, lab
   이 파일만 컴파일 & \texttt{Ctrl+\allowbreak{}Alt+\allowbreak{}B} & \ref{sec:compile}절 \\
   변환후 tex 열기 & \texttt{Ctrl+\allowbreak{}Alt+\allowbreak{}T} & \ref{sec:convert}절 \\
   결과 tex 열기 & \texttt{Ctrl+\allowbreak{}Shift+\allowbreak{}T} & \ref{sec:convert}절 \\
+  책을 Typst 파일로 변환 / Typst 거쳐 PDF로 변환 & 책 루트 \\
   PDF에서 이 위치 보기 & \texttt{Ctrl+\allowbreak{}Alt+\allowbreak{}F} & \ref{sec:forward}절 \\
   작업공간 청소… & — & \ref{sec:clean}절 \\
 \bottomrule
@@ -1538,6 +1552,16 @@ ndhmd4tex 0.22부터 원고에 ` ```external tool=도구이름, caption=…, lab
 - **문헌 목록(`--bibharvest`).** front matter에 `bibliography:`가 있고 `.bbl`이 biber 형식이면, ndhmd2html은 `bbl2bibitem.lua`가 만든 `<이름>-thebib.tex`를 읽어 목록을 만든다. 이 파일이 없거나 `.bbl`보다 오래되면 변환 경고에 그 사실이 나오는데, 앱은 변환이 끝난 뒤 `문헌 목록 준비` 창으로 **`--bibharvest`를 주고 다시 변환할지** 묻는다(`준비하고 다시 변환`/`그대로 두기`). 이는 texlua로 스크립트를 돌리며 이전 컴파일이 만든 `<이름>.tex`가 있어야 한다. 옵션 칸에 `--bibharvest`를 직접 적어 두면 묻지 않는다. 환경설정의 `HTML 변환 때마다 biber 문헌 목록을 새로 준비`를 켜면 늘 주지만 변환마다 다시 만들므로 느릴 수 있다. 시험은 가짜 ndhmd2html로 묻기·다시 변환·직접 적은 경우·환경설정 동작만 했고, 실제 `bbl2bibitem.lua` 실행은 확인하지 못했다.
 
 - **`--pdf`로 TeX 없이 PDF**(ndhmd2html 0.10.0, 0.15.4). 옵션에 `--pdf`(필요하면 `--paper A5`, `--margin "20mm"`)를 적으면 HTML을 거쳐 헤드리스 Chrome/Edge/Chromium(또는 playwright)으로 PDF를 만든다. 앱은 이때 결과 파일을 `.html`이 아니라 `.pdf`로 보고, 끝나면 시스템 PDF 뷰어로 연다(상태줄 `HTML 거친 PDF 변환 완료`). **주의:** `-o`를 주지 않으면 PDF 이름이 `<원고>.pdf`라서, TeX 컴파일이 만든 같은 이름의 PDF를 덮어쓴다. 둘 다 두려면 `-o 이름-web.pdf`를 같이 적는다. 쪽·간격 매크로는 옮기지만 TeX 조판과 모양이 같지는 않다(수식은 MathJax 로딩이 안 되면 글자 그대로 나온다).
+
+## Typst로 변환 (시제품) {#sec:typst}
+ 
+`컴파일` 메뉴의 `책을 Typst 파일로 변환`과 `책을 Typst 거쳐 PDF로 변환`(0.15.5)이 ndhmd2typst 시제품(0.1.1)을 한 번 돌린다. 이 변환기는 ndhmd4tex가 겨냥하는 섬세한 출판 수준을 내는 도구가 아니라, 원고를 Typst로 컴파일할 수 있는 `.typ` 파일로 내주는 데 뜻이 있다. HTML 변환과 마찬가지로 TeX 조판과 모양이 같지는 않다.
+ 
+- **책 전체만.** 책 루트(포함을 모두 펼침)를 변환한다. 시제품은 `--inherit-meta` 같은 옵션을 받지 않아 `이 파일만` 변환은 두지 않았다. 옵션 창도 없다.
+- **결과 이름.** `<원고>-typst.typ`(PDF까지 하면 `<원고>-typst.pdf`)로 원고 옆에 만든다. 이름을 따로 잡은 것은 TeX 컴파일이 만든 `<원고>.pdf`를 덮어쓰지 않으려는 것이다. 같은 자리에 `ndhmd.typ`(기본 함수)와, 처음 한 번만 만드는 `<원고>-typst_style.typ`(꾸밈. 용지·글자 크기·행간은 여기서 고친다)도 생긴다.
+- **PDF.** 끝나면 시스템 PDF 뷰어로 연다. 파이썬에 `typst` 패키지(`pip install typst`)가 필요하고, 처음 컴파일할 때 mitex 패키지를 내려받으므로 인터넷이 필요하다.
+- **알림.** 변환기가 안 되는 기능(문헌, raw LaTeX, `tabular`/`tblr`, TikZ 등)을 만나면 `경고:`를 내며, 끝난 뒤 콘솔 창으로 보인다. 실패하면 오류가 그대로 보인다.
+- 변환기는 PATH → ndhmd4tex가 있는 폴더 순으로 찾고, 못 찾으면 위치를 묻는다. PDF↔원고 찾기와 조판 미리보기는 TeX 쪽 전용이다.
 
 ## 작업공간 청소 {#sec:clean}
 

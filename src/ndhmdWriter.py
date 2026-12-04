@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.15.4"
+__version__ = "0.16.0"
 
 from contextlib import contextmanager
 
@@ -2986,6 +2986,7 @@ class Editor(QPlainTextEdit):
             menu.addAction("감싼 것 풀기", host.unwrap_selection)
             menu.addAction("문단 재배열", host.reflow_selection)
             menu.addAction("한자 변환\tF9", host.convert_hanja)
+            menu.addAction("사용자 한자 사전…", host.open_hanja_custom)
             if load_pmime_core() is not None:
                 pm_at = QTextCursor(at)
                 has_target = host._pm_target(pm_at) is not None
@@ -3186,6 +3187,19 @@ class Workspace:
             stem_files = [path.with_suffix(sfx) for sfx in (*self.SUFFIXES, ".pdf")]
             if not any(f.exists() for f in stem_files):
                 yield path
+        for path in self._files_with((".typ",)):
+            if not self.is_typst_product(path):
+                yield path
+
+    def is_typst_product(self, path: Path) -> bool:
+        """ndhmd2typst 가 매번 새로 쓰는 산출물인가: `ndhmd.typ`(기본 함수), 그리고 같은 이름의 원고가
+        있는 `<원고>-typst.typ`. 사람이 고치는 `<원고>-typst_style.typ` 이나 공용 스타일은 산출물이 아니다."""
+        if path.name == "ndhmd.typ":
+            return True
+        stem = path.stem
+        if stem.endswith("-typst"):
+            return any(path.with_name(stem[:-6] + sfx).exists() for sfx in self.SUFFIXES)
+        return False
 
     def aux_files(self):
         """작업공간 최상위의 부속 파일(.yaml/.yml/.bib)을 정렬된
@@ -6357,6 +6371,7 @@ class Ndhmd2htmlTool:
     ndhmd2html 은 ndhmd4tex 를 불러 쓰므로 둘이 한 폴더에 있는 것이 정상이다."""
 
     SETTING = "tool/ndhmd2html"
+    NAMES = ("ndhmd2html", "ndhmd2html.py")
 
     def __init__(self, settings: QSettings, tex_tool: "Ndhmd4tex"):
         self._settings = settings
@@ -6366,12 +6381,12 @@ class Ndhmd2htmlTool:
         saved = self._settings.value(self.SETTING, "")
         if saved and Path(saved).exists():
             return Path(saved)
-        found = shutil.which("ndhmd2html") or shutil.which("ndhmd2html.py")
+        found = shutil.which(self.NAMES[0]) or shutil.which(self.NAMES[1])
         if found:
             return Path(found)
         t = self._tex.path()
         if t is not None:
-            for name in ("ndhmd2html.py", "ndhmd2html"):
+            for name in (self.NAMES[1], self.NAMES[0]):
                 if (t.parent / name).is_file():
                     return t.parent / name
         return None
@@ -6386,6 +6401,13 @@ class Ndhmd2htmlTool:
         if tool.suffix.lower() == ".py":
             return [sys.executable, str(tool), *args]
         return [str(tool), *args]
+
+
+class Ndhmd2typstTool(Ndhmd2htmlTool):
+    """ndhmd2typst(시제품) 를 찾는 객체. 찾는 순서는 ndhmd2html 과 같다."""
+
+    SETTING = "tool/ndhmd2typst"
+    NAMES = ("ndhmd2typst", "ndhmd2typst.py")
 
 
 def split_cli_args(text: str) -> list:
@@ -7322,8 +7344,8 @@ class HanjaPopup(QFrame):
 
     chosen = Signal(int, str, str, int, int)  # (바꿀 글자 수, 한자, 읽기, 뒤에 남는 글자 수, 기호 여부)
 
-    def __init__(self, window: "MainWindow", candidates: list):
-        super().__init__(window, Qt.Popup)
+    def __init__(self, window: "MainWindow", candidates: list, parent=None):
+        super().__init__(parent or window, Qt.Popup)
         self.cands = candidates
         self.page = 0
         self.row = 0
@@ -7415,6 +7437,325 @@ class HanjaPopup(QFrame):
 
     def wheelEvent(self, e):
         self._go_page(1 if e.angleDelta().y() < 0 else -1)
+
+
+class HanjaLineEdit(QLineEdit):
+    """F9(또는 Ctrl+\\)로 한자 변환 후보 창을 여는 한 줄 입력칸. 변환은 owner.convert_in_edit 가 한다."""
+
+    def __init__(self, owner, text: str = ""):
+        super().__init__(text)
+        self._owner = owner
+
+    @staticmethod
+    def is_hanja_key(e) -> bool:
+        k, mods = e.key(), e.modifiers()
+        if k == Qt.Key_F9 and not (mods & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)):
+            return True
+        return k == Qt.Key_Backslash and bool(mods & (Qt.ControlModifier | Qt.MetaModifier))
+
+    def event(self, e):
+        if e.type() in (QEvent.ShortcutOverride, QEvent.KeyPress) and self.is_hanja_key(e):
+            e.accept()
+            if e.type() == QEvent.KeyPress:
+                self._owner.convert_in_edit(self)
+            return True
+        return super().event(e)
+
+    def focusInEvent(self, e):
+        super().focusInEvent(e)
+        self._owner.on_hanja_focus(self)
+
+
+class HanjaCustomForm(QDialog):
+    """사용자 한자 사전 항목 하나를 등록·수정하는 창. 한자 칸에서 F9 를 누르면 커서 앞의 한글이
+    한자로 바뀐다 — 후보는 편집창의 F9 와 같다(사용자 사전이 먼저, 그다음 libhangul 사전).
+    `홍길동` 이면 `홍` F9 → 洪, `길동` F9 → 吉童 처럼 이어서 조합하면 된다."""
+
+    def __init__(self, window: "MainWindow", title: str, hangul: str = "", hanja: str = "", memo: str = ""):
+        super().__init__(window)
+        self._win = window
+        self.setWindowTitle(title)
+        self.resize(420, 0)
+        self.k = QLineEdit(hangul)
+        self.k.setPlaceholderText("읽기(한글) — 예: 홍길동")
+        self.v = HanjaLineEdit(self, hanja)
+        self.v.setPlaceholderText("한자 — 칸에서 F9 로 한글을 한자로 바꿉니다")
+        self.m = QLineEdit(memo)
+        self.m.setPlaceholderText("메모(선택) — 후보 창의 뜻풀이 자리에 보입니다")
+        hint = QLabel("한자 칸에서 F9(Ctrl+\\): 커서 앞의 한글을 한자로 바꿉니다. 후보는 사용자 사전이 먼저입니다. "
+                      "한자 칸이 비어 있으면 처음 들어갈 때 한글 칸의 글을 옮겨 둡니다.")
+        hint.setWordWrap(True)
+        hint.setStyleSheet("color: gray;")
+        self.status = QLabel("")
+        self.status.setStyleSheet("color: gray;")
+        form = QFormLayout(self)
+        form.addRow("한글(읽기):", self.k)
+        form.addRow("한자 (F9):", self.v)
+        form.addRow("메모:", self.m)
+        form.addRow(hint)
+        form.addRow(self.status)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self.accept)
+        bb.rejected.connect(self.reject)
+        form.addRow(bb)
+        t = window._theme
+        self.setStyleSheet(f"""
+            QDialog {{ background: {t.panel_bg}; }}
+            QLabel {{ color: {t.gutter_fg_active}; }}
+            QLineEdit {{ background: {t.bg}; color: {t.fg}; border: 1px solid {t.gutter_fg}; }}
+        """)
+
+    def values(self):
+        return self.k.text().strip(), self.v.text().strip(), self.m.text().strip()
+
+    def accept(self):
+        core = load_hanja_core()
+        try:
+            core.CustomDict.check(self.k.text(), self.v.text())
+        except ValueError as e:
+            QMessageBox.warning(self, "사용자 한자 사전", str(e))
+            return
+        super().accept()
+
+    # -- 한자 칸의 F9 ---------------------------------------------------------------
+
+    def on_hanja_focus(self, le):
+        if le is self.v and not le.text().strip() and self.k.text().strip():
+            le.setText(" ".join(self.k.text().split()))
+            le.setCursorPosition(len(le.text()))
+
+    def convert_in_edit(self, le: QLineEdit):
+        core = load_hanja_core()
+        if core is None:
+            return
+        QGuiApplication.inputMethod().commit()        # 조합 중인 글자를 먼저 확정한다
+        QCoreApplication.processEvents()
+        h = self._win.hanja_handle(
+            after_build=lambda: self.status.setText("한자 사전을 만들었습니다 — F9 를 다시 눌러 주세요."))
+        if h is None:
+            self.status.setText("한자 사전을 준비하는 중이거나 찾지 못했습니다 — 잠시 뒤 다시 F9 를 눌러 주세요.")
+            return
+        text, pos = le.text(), le.cursorPosition()
+        sel = le.selectedText()
+        if sel:
+            start = le.selectionStart()
+            end = start + len(sel)
+            cands = core.find_candidates(h, "", sel, self._win.prefs.hanja_recent_first())
+        else:
+            start = end = pos
+            cands = core.find_candidates(h, text[:pos], "", self._win.prefs.hanja_recent_first())
+        if not cands:
+            self.status.setText("한자 후보가 없습니다.")
+            return
+        self.status.setText("")
+        pop = HanjaPopup(self._win, cands, parent=self)
+        pop.chosen.connect(lambda n, hj, rd, tail, kind, le=le, a=start, b=end:
+                           self._apply(le, a, b, n, hj, rd, tail))
+        self._popup = pop
+        try:
+            rect = le.cursorRect()
+        except Exception:
+            rect = le.rect()
+        pos_g = le.mapToGlobal(rect.bottomLeft())
+        screen = QGuiApplication.screenAt(pos_g) or QGuiApplication.primaryScreen()
+        pop.adjustSize()
+        g = screen.availableGeometry()
+        pop.move(QPoint(max(g.left(), min(pos_g.x(), g.right() - pop.width())),
+                        max(g.top(), min(pos_g.y(), g.bottom() - pop.height()))))
+        pop.show()
+        pop.setFocus()
+
+    def _apply(self, le: QLineEdit, start: int, end: int, n: int, hanja: str, reading: str, tail: int):
+        text = le.text()
+        if end != start:                       # 선택은 통째로 바꾼다
+            a, b = start, end
+        else:                                  # 낱말 앞쪽만 바꾸면 뒤 tail 글자는 그대로
+            b = start - tail
+            a = b - n
+        le.setText(text[:a] + hanja + text[b:])
+        le.setCursorPosition(a + len(hanja) + tail)
+        le.setFocus()
+        try:
+            self._win._hanja.remember(reading, hanja)
+        except Exception:
+            pass
+
+
+class HanjaCustomDialog(QDialog):
+    """사용자 한자 사전 — libhangul 에 없는 고유명사 등을 등록해 F9 후보에 쓴다. 등록·수정·삭제·전체 삭제.
+    목록은 등록 순서이며, 같은 읽기에서는 위쪽이 후보에서 먼저 나온다. 저장은 바로 파일(hanja_custom.json)에
+    하고 F9 에도 곧바로 반영된다."""
+
+    def __init__(self, window: "MainWindow"):
+        super().__init__(window, Qt.Tool)
+        self._win = window
+        self.cd = window.hanja_custom()
+        self.setWindowTitle("사용자 한자 사전")
+        self.resize(420, 460)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("검색 (한글·한자·메모)")
+        self.search.textChanged.connect(self.refresh)
+        self.list = QListWidget()
+        self.list.itemDoubleClicked.connect(lambda *_: self.edit_entry())
+        f = self.list.font()
+        f.setPointSizeF(f.pointSizeF() * 1.15)
+        self.list.setFont(f)
+        add_btn = QPushButton("등록")
+        add_btn.clicked.connect(self.add_entry)
+        edit_btn = QPushButton("수정")
+        edit_btn.clicked.connect(self.edit_entry)
+        del_btn = QPushButton("삭제")
+        del_btn.clicked.connect(self.delete_entry)
+        clear_btn = QPushButton("전체 삭제")
+        clear_btn.clicked.connect(self.clear_all)
+        reload_btn = QPushButton("다시 읽기")
+        reload_btn.setToolTip("파일을 다시 읽습니다(다른 곳에서 고쳤을 때)")
+        reload_btn.clicked.connect(self.reload)
+        btns = QHBoxLayout()
+        for b in (add_btn, edit_btn, del_btn, clear_btn):
+            btns.addWidget(b)
+        btns.addStretch(1)
+        btns.addWidget(reload_btn)
+        self.info = QLabel("")
+        self.info.setStyleSheet("color: gray;")
+        self.info.setWordWrap(True)
+        box = QVBoxLayout(self)
+        box.addWidget(self.search)
+        box.addWidget(self.list, 1)
+        box.addLayout(btns)
+        box.addWidget(self.info)
+        t = window._theme
+        self.setStyleSheet(f"""
+            QDialog {{ background: {t.panel_bg}; }}
+            QLabel {{ color: {t.gutter_fg_active}; }}
+            QLineEdit, QListWidget {{ background: {t.bg}; color: {t.fg};
+                border: 1px solid {t.gutter_fg}; }}
+            QListWidget::item:selected {{ background: {t.match_active_bg}; color: {t.fg}; }}
+        """)
+        self.search.installEventFilter(self)
+        self.list.installEventFilter(self)
+        self.refresh()
+
+    def eventFilter(self, obj, event):
+        if event.type() == QEvent.ShortcutOverride and event.key() == Qt.Key_Escape:
+            event.accept()
+            return True
+        if event.type() == QEvent.KeyPress:
+            key = event.key()
+            if key == Qt.Key_Escape:
+                if obj is self.search and self.search.text():
+                    self.search.clear()
+                else:
+                    self.close()
+                return True
+            if obj is self.search and key == Qt.Key_Down:
+                self.list.setFocus()
+                return True
+            if obj is self.list and key in (Qt.Key_Return, Qt.Key_Enter):
+                self.edit_entry()
+                return True
+            if obj is self.list and key in (Qt.Key_Delete, Qt.Key_Backspace):
+                self.delete_entry()
+                return True
+        return super().eventFilter(obj, event)
+
+    # -- 목록 -----------------------------------------------------------------
+
+    def refresh(self, *_, select=None):
+        rows = self.cd.all()
+        total = len(rows)
+        text = self.search.text().strip().lower()
+        if text:
+            rows = [e for e in rows if text in e["hangul"].lower() or text in e["hanja"].lower()
+                    or text in e["memo"].lower()]
+        self.list.clear()
+        for e in rows:
+            label = f"{e['hanja']}   {e['hangul']}" + (f"   ({e['memo']})" if e["memo"] else "")
+            item = QListWidgetItem(label)
+            item.setData(Qt.UserRole, (e["hangul"], e["hanja"], e["memo"]))
+            self.list.addItem(item)
+        row = 0
+        if select is not None:
+            for i in range(self.list.count()):
+                if self.list.item(i).data(Qt.UserRole)[:2] == select:
+                    row = i
+                    break
+        if self.list.count():
+            self.list.setCurrentRow(row)
+        err = f"\n읽지 못했습니다: {self.cd.load_error}" if self.cd.load_error else ""
+        self.info.setText(f"{self.list.count()} / {total}개 — {self.cd.path}\n"
+                          "같은 읽기에서는 위쪽이 F9 후보에서 먼저 나옵니다." + err)
+
+    def reload(self):
+        self.cd.load()
+        self.refresh()
+
+    def _current(self):
+        item = self.list.currentItem()
+        return item.data(Qt.UserRole) if item else None
+
+    # -- 등록·수정·삭제 --------------------------------------------------------------
+
+    def add_entry(self):
+        form = HanjaCustomForm(self._win, "사용자 한자 사전 — 등록")
+        if form.exec() != QDialog.Accepted:
+            return
+        hangul, hanja, memo = form.values()
+        try:
+            e = self.cd.add(hangul, hanja, memo)
+        except (OSError, ValueError) as err:
+            QMessageBox.warning(self, "사용자 한자 사전", f"등록하지 못했습니다: {err}")
+            return
+        self.search.clear()
+        self.refresh(select=(e["hangul"], e["hanja"]))
+
+    def edit_entry(self):
+        cur = self._current()
+        if cur is None:
+            return
+        form = HanjaCustomForm(self._win, "사용자 한자 사전 — 수정", *cur)
+        if form.exec() != QDialog.Accepted:
+            return
+        hangul, hanja, memo = form.values()
+        try:
+            e = self.cd.update(cur[0], cur[1], hangul, hanja, memo)
+        except (OSError, ValueError) as err:
+            QMessageBox.warning(self, "사용자 한자 사전", f"수정하지 못했습니다: {err}")
+            return
+        self.refresh(select=(e["hangul"], e["hanja"]))
+
+    def delete_entry(self):
+        cur = self._current()
+        if cur is None:
+            return
+        if QMessageBox.question(self, "사용자 한자 사전", f"{cur[1]}   {cur[0]}\n\n이 항목을 지울까요?",
+                                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        row = self.list.currentRow()
+        try:
+            self.cd.delete(cur[0], cur[1])
+        except OSError as err:
+            QMessageBox.warning(self, "사용자 한자 사전", f"지우지 못했습니다: {err}")
+            return
+        self.refresh()
+        if self.list.count():
+            self.list.setCurrentRow(min(row, self.list.count() - 1))
+
+    def clear_all(self):
+        n = len(self.cd)
+        if not n:
+            return
+        if QMessageBox.question(
+                self, "사용자 한자 사전 — 전체 삭제",
+                f"등록한 {n}개를 모두 지웁니다. 되돌릴 수 없습니다.\n계속할까요?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No) != QMessageBox.Yes:
+            return
+        try:
+            self.cd.clear()
+        except OSError as err:
+            QMessageBox.warning(self, "사용자 한자 사전", f"지우지 못했습니다: {err}")
+            return
+        self.refresh()
 
 
 # ===========================================================================
@@ -8687,7 +9028,7 @@ class FilePeekDialog(QDialog):
     """
 
     TEXT_SUFFIXES = {".md", ".txt", ".nmd", ".mmd", ".yaml", ".yml",
-                     ".bib", ".tex", ".sty", ".cls", ".json", ".csv", ".log"}
+                     ".bib", ".tex", ".sty", ".cls", ".typ", ".json", ".csv", ".log"}
     IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp"}
 
     def __init__(self, window: "MainWindow", path: Path):
@@ -18991,6 +19332,9 @@ class MainWindow(QMainWindow):
         self.html_tool = Ndhmd2htmlTool(self._settings, self.tool)
         self._html_proc = None
         self._last_html = None
+        self.typst_tool = Ndhmd2typstTool(self._settings, self.tool)
+        self._typst_proc = None
+        self._last_typst = None
         self._lint_proc = None
         self._compile_proc = None
         self._compile_target = None
@@ -19292,6 +19636,7 @@ class MainWindow(QMainWindow):
         act(m, "선택을 pm 변환 (현재 설정으로 바로)", "Ctrl+Shift+H", self.convert_selection_pmime)
         self._act_hanja = act(m, "한자 변환(&K)", "F9", self.convert_hanja)
         self._act_hanja.setShortcuts([QKeySequence("F9"), QKeySequence("Ctrl+\\")])
+        act(m, "사용자 한자 사전(&U)…", None, self.open_hanja_custom)
         # 숨은 개발용 단축키 — 메뉴에는 넣지 않는다: 한자 사전 DB 지우기(다음 F9 에서 다시 만듦).
         self._sc_hanja_reset = QShortcut(QKeySequence("Ctrl+Shift+Alt+F9"), self)
         self._sc_hanja_reset.setContext(Qt.ApplicationShortcut)
@@ -19385,6 +19730,9 @@ class MainWindow(QMainWindow):
         act(m, "이 파일만 HTML로 변환", None, lambda: self.run_html("file"))
         act(m, "HTML 변환 옵션…", None, lambda: self.run_html("book", force_dialog=True))
         act(m, "변환한 HTML 열기", None, self.open_html_result)
+        m.addSeparator()
+        act(m, "책을 Typst 파일로 변환", None, lambda: self.run_typst(False))
+        act(m, "책을 Typst 거쳐 PDF로 변환", None, lambda: self.run_typst(True))
         m.addSeparator()
         act(m, "PDF에서 이 위치 보기(&V)", "Ctrl+Alt+F", self.forward_search)
         m.addSeparator()
@@ -20318,6 +20666,9 @@ class MainWindow(QMainWindow):
                 it.setData(0, Qt.UserRole + 1, "note")
                 if p.name in Workspace.COMPILE_NOTE_NAMES:
                     tip = "컴파일 참고 파일 — 클릭하면 내용을 훑어봅니다"
+                elif p.suffix.lower() == ".typ":
+                    tip = ("Typst 꾸밈·스타일 파일 — 클릭하면 내용을 훑어보고, "
+                           "우클릭으로 시스템 편집기로 열 수 있습니다")
                 elif p.suffix.lower() in (".sty", ".cls"):
                     tip = "스타일·클래스 파일 — 클릭하면 내용을 훑어보고, 우클릭으로 시스템 편집기로 열 수 있습니다"
                 else:
@@ -22811,6 +23162,67 @@ class MainWindow(QMainWindow):
 
     # (--pdf 로 만든 PDF 도 같은 길로 열린다: 시스템 기본 앱이 연다.)
 
+    # -- Typst 변환 (ndhmd2typst, 시제품) -------------------------------------------
+
+    def run_typst(self, as_pdf: bool):
+        """책 전체를 Typst 로 바꾼다. 결과는 <원고>-typst.typ(/.pdf) — TeX 컴파일 PDF 를 덮어쓰지 않게
+        이름을 따로 잡는다. 시제품은 --inherit-meta 등을 받지 않으므로 책 단위만 다룬다."""
+        if self._path is None:
+            QMessageBox.information(self, "Typst 변환", "먼저 원고를 열어 주세요.")
+            return
+        if self._typst_proc is not None:
+            return
+        if not self.confirm_discard_all("Typst 변환"):
+            return
+        if self.typst_tool.path() is None:
+            QMessageBox.information(
+                self, "ndhmd2typst 를 찾지 못했습니다",
+                "PATH 와 ndhmd4tex 가 있는 폴더에 ndhmd2typst 가 없습니다. 위치를 지정해 주세요.")
+            name, _ = QFileDialog.getOpenFileName(
+                self, "ndhmd2typst 위치", str(Path.home()),
+                "ndhmd2typst (ndhmd2typst ndhmd2typst.py);;모든 파일 (*)")
+            if not name:
+                return
+            self.typst_tool.set_path(Path(name))
+        target = LabelIndex.book_files(self.index, self._path)[0]
+        out = target.with_name(target.stem + "-typst.typ")
+        args = ["-o", str(out)] + (["--pdf"] if as_pdf else [])
+        cmd = self.typst_tool.command([*args, str(target)])
+        if cmd is None:
+            return
+        result = out.with_suffix(".pdf") if as_pdf else out
+        self.statusBar().showMessage(f"{target.name} → {'Typst 거쳐 PDF' if as_pdf else 'Typst'} 변환 중…")
+        proc = QProcess(self)
+        proc.setWorkingDirectory(str(target.parent))
+        proc.setProcessChannelMode(QProcess.MergedChannels)
+        proc.finished.connect(lambda code, stt, p=proc, r=result: self._typst_finished(p, r))
+        proc.errorOccurred.connect(lambda e, p=proc: self._typst_failed(p))
+        self._typst_proc = proc
+        proc.start(cmd[0], cmd[1:])
+
+    def _typst_failed(self, proc):
+        if proc is not self._typst_proc:
+            return
+        self._typst_proc = None
+        QMessageBox.warning(self, "실행 실패", "ndhmd2typst 를 실행하지 못했습니다.")
+
+    def _typst_finished(self, proc, result: Path):
+        if proc is not self._typst_proc:
+            return
+        self._typst_proc = None
+        raw = decode_subprocess_output(bytes(proc.readAllStandardOutput())).strip()
+        if proc.exitCode() != 0 or not result.exists():
+            ConsoleOutputDialog(self, "Typst 변환 실패", raw or "출력이 없습니다.").show()
+            self.statusBar().showMessage("Typst 변환 실패", 5000)
+            return
+        self._last_typst = result
+        self.statusBar().showMessage(f"Typst 변환 완료 — {result.name}", 8000)
+        if any(l.startswith(("경고", "알림")) for l in raw.splitlines()):
+            ConsoleOutputDialog(self, "Typst 변환 — 알림", raw).show()
+        if result.suffix.lower() == ".pdf":
+            if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(result))):
+                QMessageBox.warning(self, "Typst 변환", f"{result.name} 을(를) 열지 못했습니다.")
+
     def run_compile(self, scope: str = "book"):
         """scope: 'book' — 책 최상위(포함을 다 펼친 전체),
                   'file' — 지금 연 파일만 낱장으로(자신의 front matter,
@@ -24594,6 +25006,50 @@ class MainWindow(QMainWindow):
 
     # -- 한자 변환 (F9) ---------------------------------------------------------
 
+    def hanja_custom(self):
+        """사용자 한자 사전(창·F9 가 함께 쓰는 하나). hanja_core 가 없거나 낡았으면 None."""
+        core = load_hanja_core()
+        if core is None or not hasattr(core, "CustomDict"):
+            return None
+        if getattr(self, "_hanja_custom", None) is None:
+            self._hanja_custom = core.CustomDict(hanja_data_dir() / "hanja_custom.json")
+        return self._hanja_custom
+
+    def hanja_handle(self, after_build=None):
+        """사전 조회 객체(self._hanja). 아직 사전 DB 가 없으면 만들기 시작하고 None — 다 만들면 after_build()."""
+        core = load_hanja_core()
+        if core is None:
+            self.statusBar().showMessage(
+                "hanja_core.py 를 찾지 못했습니다 — ndhmdWriter.py 와 같은 폴더에 두세요.", 6000)
+            return None
+        db = hanja_data_dir() / "hanja_dict.db"
+        if not core.dict_is_ready(str(db), find_mssymbol_txt() is not None):
+            self._hanja_after_build = after_build
+            self._build_hanja_dict(core, db)
+            return None
+        if getattr(self, "_hanja", None) is None:
+            kw = {"custom": self.hanja_custom()} if hasattr(core, "CustomDict") else {}
+            try:
+                self._hanja = core.Hanja(str(db), str(hanja_data_dir() / "hanja_user.db"), **kw)
+            except Exception as e:
+                self.statusBar().showMessage(f"한자 사전을 열지 못했습니다: {e}", 6000)
+                return None
+        return self._hanja
+
+    def open_hanja_custom(self):
+        if self.hanja_custom() is None:
+            self.statusBar().showMessage(
+                "사용자 한자 사전은 hanja_core.py 0.4.0 이상이 필요합니다 — ndhmdWriter.py 와 같은 폴더에 두세요.", 6000)
+            return
+        dlg = getattr(self, "_hanja_custom_dlg", None)
+        if dlg is None:
+            dlg = self._hanja_custom_dlg = HanjaCustomDialog(self)
+        else:
+            dlg.refresh()
+        dlg.show()
+        dlg.raise_()
+        dlg.activateWindow()
+
     def convert_hanja(self, *_, _tries: int = 0):
         """커서 앞의 한글(또는 선택한 글자)을 한자로 바꾸는 후보 창을 연다. 음(`가`)·단어(`국가`)·
         훈음(`노래 가`)을 모두 찾는다. 사전은 처음 쓸 때 한 번 만든다."""
@@ -24618,16 +25074,8 @@ class MainWindow(QMainWindow):
                     self.statusBar().showMessage(
                         "조합 중인 글자를 확정(Space 등)한 뒤 다시 눌러 주세요.", 4000)
                 return
-        db = hanja_data_dir() / "hanja_dict.db"
-        if not core.dict_is_ready(str(db), find_mssymbol_txt() is not None):
-            self._build_hanja_dict(core, db)
+        if self.hanja_handle(after_build=self.convert_hanja) is None:
             return
-        if getattr(self, "_hanja", None) is None:
-            try:
-                self._hanja = core.Hanja(str(db), str(hanja_data_dir() / "hanja_user.db"))
-            except Exception as e:
-                self.statusBar().showMessage(f"한자 사전을 열지 못했습니다: {e}", 6000)
-                return
         cur = ed.textCursor()
         selected = cur.selectedText().replace("\u2029", "\n") if cur.hasSelection() else ""
         before = "" if cur.hasSelection() else cur.block().text()[:cur.positionInBlock()]
@@ -24708,7 +25156,9 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"한자 사전을 만들지 못했습니다: {err}", 8000)
             return
         self.statusBar().showMessage("한자 사전을 만들었습니다.", 3000)
-        self.convert_hanja()
+        cb, self._hanja_after_build = getattr(self, "_hanja_after_build", None), None
+        if cb is not None:
+            cb()
 
     def _apply_hanja(self, n: int, hanja: str, reading: str, tail: int = 0, kind: int = 0):
         cur = QTextCursor(self._hanja_anchor)
@@ -26437,6 +26887,48 @@ _EN = {
     'HTML 열기': 'Open HTML',
     '변환한 HTML 이 아직 없습니다.': 'No converted HTML yet.',
     'ndhmd2html 를 실행하지 못했습니다.': 'Could not run ndhmd2html.',
+    'Typst 꾸밈·스타일 파일 — 클릭하면 내용을 훑어보고, 우클릭으로 시스템 편집기로 열 수 있습니다': 'Typst style file — click to preview; right-click to open in your system editor',
+    '사용자 한자 사전(&U)…': 'User hanja dictionary(&U)…',
+    '사용자 한자 사전…': 'User hanja dictionary…',
+    '사용자 한자 사전': 'User hanja dictionary',
+    '사용자 한자 사전 — 등록': 'User hanja dictionary — Add',
+    '사용자 한자 사전 — 수정': 'User hanja dictionary — Edit',
+    '사용자 한자 사전 — 전체 삭제': 'User hanja dictionary — Delete all',
+    '검색 (한글·한자·메모)': 'Search (hangul, hanja, memo)',
+    '등록': 'Add',
+    '전체 삭제': 'Delete all',
+    '읽기(한글) — 예: 홍길동': 'Reading (hangul) — e.g. 홍길동',
+    '한자 — 칸에서 F9 로 한글을 한자로 바꿉니다': 'Hanja — press F9 in this box to convert hangul to hanja',
+    '메모(선택) — 후보 창의 뜻풀이 자리에 보입니다': 'Memo (optional) — shown where the candidate window shows the meaning',
+    '한자 칸에서 F9(Ctrl+\\): 커서 앞의 한글을 한자로 바꿉니다. 후보는 사용자 사전이 먼저입니다. 한자 칸이 비어 있으면 처음 들어갈 때 한글 칸의 글을 옮겨 둡니다.': 'In the Hanja box, F9 (Ctrl+\\) converts the hangul before the cursor to hanja. User-dictionary candidates come first. If the box is empty, the hangul is copied into it when you first enter.',
+    '한글(읽기):': 'Hangul (reading):',
+    '한자 (F9):': 'Hanja (F9):',
+    '메모:': 'Memo:',
+    '한자 사전을 만들었습니다 — F9 를 다시 눌러 주세요.': 'Hanja dictionary built — press F9 again.',
+    '한자 사전을 준비하는 중이거나 찾지 못했습니다 — 잠시 뒤 다시 F9 를 눌러 주세요.': 'The hanja dictionary is being prepared or was not found — try F9 again shortly.',
+    '{} / {}개 — {}\n같은 읽기에서는 위쪽이 F9 후보에서 먼저 나옵니다.': '{0} / {1} — {2}\nFor the same reading, entries higher up come first in F9 candidates.',
+    '\n읽지 못했습니다: {}': '\nCould not read: {0}',
+    '등록하지 못했습니다: {}': 'Could not add: {0}',
+    '수정하지 못했습니다: {}': 'Could not edit: {0}',
+    '지우지 못했습니다: {}': 'Could not delete: {0}',
+    '{}   {}\n\n이 항목을 지울까요?': '{0}   {1}\n\nDelete this entry?',
+    '등록한 {}개를 모두 지웁니다. 되돌릴 수 없습니다.\n계속할까요?': 'This deletes all {0} entries. It cannot be undone.\nContinue?',
+    '한글(읽기)을 적어 주세요.': 'Enter the reading (hangul).',
+    '한글 칸에는 한글만 쓸 수 있습니다: {}': 'Only hangul can go in the Hangul box: {0}',
+    '한자 칸이 비어 있습니다.': 'The Hanja box is empty.',
+    '한자 칸은 한 줄이어야 합니다.': 'The Hanja box must be a single line.',
+    '이미 등록되어 있습니다: {} → {}': 'Already registered: {0} → {1}',
+    '고칠 항목을 찾지 못했습니다(다른 곳에서 바뀌었을 수 있습니다).': 'The entry to edit was not found (it may have been changed elsewhere).',
+    '사용자 한자 사전은 hanja_core.py 0.4.0 이상이 필요합니다 — ndhmdWriter.py 와 같은 폴더에 두세요.': 'The user hanja dictionary needs hanja_core.py 0.4.0 or later — put it in the same folder as ndhmdWriter.py.',
+    '책을 Typst 파일로 변환': 'Convert book to Typst file',
+    '책을 Typst 거쳐 PDF로 변환': 'Convert book to PDF via Typst',
+    'Typst 변환': 'Typst conversion',
+    'ndhmd2typst 를 찾지 못했습니다': 'ndhmd2typst not found',
+    'PATH 와 ndhmd4tex 가 있는 폴더에 ndhmd2typst 가 없습니다. 위치를 지정해 주세요.': 'ndhmd2typst is not on PATH or beside ndhmd4tex. Please locate it.',
+    'ndhmd2typst 위치': 'Locate ndhmd2typst',
+    'ndhmd2typst 를 실행하지 못했습니다.': 'Could not run ndhmd2typst.',
+    'Typst 변환 실패': 'Typst conversion failed',
+    'Typst 변환 — 알림': 'Typst conversion — notes',
     '실행 전 확인': 'Confirm before run',
     '외부 도구 실행 — {}': 'Run external tool — {0}',
     '대상: {} · {}자': 'Target: {0} · {1} chars',

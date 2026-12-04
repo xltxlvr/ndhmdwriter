@@ -11,12 +11,17 @@
 사전 DB(읽기 전용)와 사용자 DB(최근 기록)를 따로 둔다. 앱을 묶으면 설치 폴더는 읽기 전용이기
 때문에, 만든 사전 DB 와 최근 기록은 쓸 수 있는 곳(사용자 폴더)에 둔다.
 
+사용자 한자 사전(0.4.0)은 이 둘과 또 따로 JSON 파일(`hanja_custom.json`)에 둔다 — libhangul 에 없는
+고유명사 따위를 사용자가 등록한다. 사전 DB 를 다시 만들어도 지워지지 않고, 같은 읽기의 후보에서
+사용자 항목이 사전 항목보다 앞에 나온다.
+
 Copyright (c) 2005,2006 Choe Hwanjin (hanja.txt, BSD), 2005-2014 (mssymbol.txt, BSD) — 사전 파일 첫머리의 문구를 지우지 말 것.
 """
+import json
 import os
 import sqlite3
 
-__version__ = "0.3.1"
+__version__ = "0.4.0"
 
 SCHEMA_VERSION = 5
 MAX_KEY = 12            # 커서 앞에서 거슬러 올라가 볼 최대 글자 수(공백 포함)
@@ -102,10 +107,164 @@ def build_dict(txt_path, db_path, symbol_path=None):
     return len(rows)
 
 
-class Hanja:
-    """사전 DB(읽기)와 사용자 DB(최근 기록)를 묶은 조회 객체. 쓰는 스레드에서 만들 것."""
+# ── 사용자 한자 사전 ──────────────────────────────────────────────
 
-    def __init__(self, db_path, user_path):
+CUSTOM_VERSION = 1
+
+
+def custom_meaning(entry):
+    """후보 창에 보일 뜻풀이: 사용자 사전의 것임을 알리고, 메모가 있으면 덧붙인다."""
+    memo = (entry.get("memo") or "").strip()
+    return "사용자 사전" + (" — " + memo if memo else "")
+
+
+class CustomDict:
+    """사용자 한자 사전 — 사전 DB 와 따로 둔 JSON 파일. 항목은 `{hangul, hanja, memo}` 이고
+    같은 한글에 한자를 여럿 둘 수 있다(등록 순서가 후보 순서). 한글 + 한자 한 쌍이 키이다.
+    파일이 바뀌었으면(다른 창·손으로 고침) 조회·변경 전에 다시 읽는다. 깨진 파일은 덮어쓰기 전에
+    `.broken` 으로 남긴다."""
+
+    def __init__(self, path):
+        self.path = str(path)
+        self.entries = []
+        self.load_error = None
+        self._stamp = None
+        self.load()
+
+    def _stat(self):
+        try:
+            st = os.stat(self.path)
+            return (st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def load(self):
+        self._stamp = self._stat()
+        self.entries = []
+        self.load_error = None
+        if self._stamp is None:
+            return
+        try:
+            with open(self.path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            rows = data.get("entries", []) if isinstance(data, dict) else data
+            for e in rows:
+                hangul = " ".join(str(e.get("hangul", "")).split())
+                hanja = str(e.get("hanja", "")).strip()
+                if hangul and hanja and not any(x["hangul"] == hangul and x["hanja"] == hanja
+                                                for x in self.entries):
+                    self.entries.append({"hangul": hangul, "hanja": hanja,
+                                         "memo": str(e.get("memo", "")).strip()})
+        except (OSError, ValueError, AttributeError, TypeError) as err:
+            self.entries = []
+            self.load_error = str(err)
+
+    def refresh(self):
+        if self._stat() != self._stamp:
+            self.load()
+
+    def save(self):
+        os.makedirs(os.path.dirname(os.path.abspath(self.path)), exist_ok=True)
+        if self.load_error and os.path.exists(self.path):
+            try:
+                os.replace(self.path, self.path + ".broken")
+            except OSError:
+                pass
+            self.load_error = None
+        tmp = self.path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump({"version": CUSTOM_VERSION, "entries": self.entries}, f,
+                      ensure_ascii=False, indent=1)
+            f.write("\n")
+        os.replace(tmp, self.path)
+        self._stamp = self._stat()
+
+    # -- 조회 ----------------------------------------------------------------
+
+    def all(self):
+        self.refresh()
+        return [dict(e) for e in self.entries]
+
+    def __len__(self):
+        self.refresh()
+        return len(self.entries)
+
+    def by_key(self, key):
+        self.refresh()
+        return [e for e in self.entries if e["hangul"] == key]
+
+    def by_hanja(self, hanja):
+        self.refresh()
+        return [e for e in self.entries if e["hanja"] == hanja]
+
+    # -- 변경 ----------------------------------------------------------------
+
+    @staticmethod
+    def check(hangul, hanja):
+        """(정리한 한글, 정리한 한자). 잘못이면 ValueError(사용자에게 보일 문구)."""
+        hangul = " ".join((hangul or "").split())
+        hanja = (hanja or "").strip()
+        if not hangul:
+            raise ValueError("한글(읽기)을 적어 주세요.")
+        bad = sorted({c for c in hangul if not is_key_char(c)})
+        if bad:
+            raise ValueError("한글 칸에는 한글만 쓸 수 있습니다: " + " ".join(bad))
+        if not hanja:
+            raise ValueError("한자 칸이 비어 있습니다.")
+        if "\n" in hanja or "\r" in hanja:
+            raise ValueError("한자 칸은 한 줄이어야 합니다.")
+        return hangul, hanja
+
+    def add(self, hangul, hanja, memo=""):
+        self.refresh()
+        hangul, hanja = self.check(hangul, hanja)
+        if any(e["hangul"] == hangul and e["hanja"] == hanja for e in self.entries):
+            raise ValueError("이미 등록되어 있습니다: %s → %s" % (hangul, hanja))
+        e = {"hangul": hangul, "hanja": hanja, "memo": (memo or "").strip()}
+        self.entries.append(e)
+        self.save()
+        return dict(e)
+
+    def update(self, old_hangul, old_hanja, hangul, hanja, memo=""):
+        """항목 하나를 고친다. 한글·한자가 그대로면 제자리에서, 바뀌면 같은 자리에서 바꾼다
+        (등록 순서 = 후보 순서를 지킨다)."""
+        self.refresh()
+        hangul, hanja = self.check(hangul, hanja)
+        idx = next((i for i, e in enumerate(self.entries)
+                    if e["hangul"] == old_hangul and e["hanja"] == old_hanja), None)
+        if idx is None:
+            raise ValueError("고칠 항목을 찾지 못했습니다(다른 곳에서 바뀌었을 수 있습니다).")
+        if (hangul, hanja) != (old_hangul, old_hanja) and any(
+                e["hangul"] == hangul and e["hanja"] == hanja for e in self.entries):
+            raise ValueError("이미 등록되어 있습니다: %s → %s" % (hangul, hanja))
+        self.entries[idx] = {"hangul": hangul, "hanja": hanja, "memo": (memo or "").strip()}
+        self.save()
+        return dict(self.entries[idx])
+
+    def delete(self, hangul, hanja):
+        self.refresh()
+        n = len(self.entries)
+        self.entries = [e for e in self.entries if not (e["hangul"] == hangul and e["hanja"] == hanja)]
+        if len(self.entries) != n:
+            self.save()
+            return True
+        return False
+
+    def clear(self):
+        """전부 지운다. 지운 개수."""
+        self.refresh()
+        n = len(self.entries)
+        self.entries = []
+        self.save()
+        return n
+
+
+class Hanja:
+    """사전 DB(읽기)와 사용자 DB(최근 기록)를 묶은 조회 객체. 쓰는 스레드에서 만들 것.
+    custom 은 사용자 한자 사전(CustomDict 또는 그 파일 경로) — 있으면 조회에서 사전보다 앞선다."""
+
+    def __init__(self, db_path, user_path, custom=None):
+        self.custom = CustomDict(custom) if isinstance(custom, (str, os.PathLike)) else custom
         self.conn = sqlite3.connect(db_path)
         os.makedirs(os.path.dirname(os.path.abspath(user_path)), exist_ok=True)
         self.user = sqlite3.connect(user_path)
@@ -146,12 +305,24 @@ class Hanja:
                     % ",".join("?" * len(readings)), readings):
                 used[(hangul, hanja)] = ts
             out.sort(key=lambda o: ((0, -used[(o[1], o[0])]) if (o[1], o[0]) in used else (1, 0), o[3]))
-        return [(h, r, m, k) for h, r, m, _, k in out]
+        res = [(h, r, m, k) for h, r, m, _, k in out]
+        if self.custom is not None:
+            mine = self.custom.by_key(key)
+            if mine:                         # 사용자 사전이 같은 읽기의 사전 항목보다 앞선다
+                head = [(e["hanja"], key, custom_meaning(e), 0) for e in mine]
+                taken = {e["hanja"] for e in mine}
+                res = head + [x for x in res if x[0] not in taken]
+        return res
 
     def reverse(self, hanja):
-        """한자(글자 또는 단어) → [(음/읽기, 훈음 뜻풀이)] — 사전 순. 없으면 []. 기호는 제외한다."""
-        return [(h, m) for h, m in self.conn.execute(
-            "SELECT hangul, meaning FROM hanja_dict WHERE hanja = ? AND kind = 0 ORDER BY id", (hanja,))]
+        """한자(글자 또는 단어) → [(음/읽기, 훈음 뜻풀이)] — 사전 순(사용자 사전이 먼저). 없으면 []. 기호는 제외한다."""
+        mine = []
+        if self.custom is not None:
+            mine = [(e["hangul"], custom_meaning(e)) for e in self.custom.by_hanja(hanja)]
+        taken = {h for h, _ in mine}
+        return mine + [(h, m) for h, m in self.conn.execute(
+            "SELECT hangul, meaning FROM hanja_dict WHERE hanja = ? AND kind = 0 ORDER BY id", (hanja,))
+            if h not in taken]
 
     def remember(self, hangul, hanja):
         self._tick += 1
