@@ -26,3 +26,6 @@ Pillow>=10.0
 
 # fonttools. font.py가 요구한다.
 fontTools
+
+# typst
+typst
