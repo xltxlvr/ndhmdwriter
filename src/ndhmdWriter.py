@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.16.1"
+__version__ = "0.16.2"
 
 from contextlib import contextmanager
 
@@ -3199,10 +3199,9 @@ class Workspace:
                 yield path
 
     def is_typst_product(self, path: Path) -> bool:
-        """ndhmd2typst 가 매번 새로 쓰는 산출물인가: `ndhmd.typ`(기본 함수), 그리고 같은 이름의 원고가
-        있는 `<원고>-typst.typ`. 사람이 고치는 `<원고>-typst_style.typ` 이나 공용 스타일은 산출물이 아니다."""
-        if path.name == "ndhmd.typ":
-            return True
+        """서랍에서 숨길 변환 결과인가: 같은 이름의 원고가 있는 `<원고>-typst.typ`. `ndhmd.typ`(기본 함수)은
+        고치지는 않지만 시험·확인할 때 보게 되므로 숨기지 않는다(0.16.2). 사람이 고치는
+        `<원고>-typst_style.typ` 이나 공용 스타일도 숨기지 않는다."""
         stem = path.stem
         if stem.endswith("-typst"):
             return any(path.with_name(stem[:-6] + sfx).exists() for sfx in self.SUFFIXES)
@@ -19740,6 +19739,7 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         act(m, "책을 Typst 파일로 변환", None, lambda: self.run_typst(False))
         act(m, "책을 Typst 거쳐 PDF로 변환", None, lambda: self.run_typst(True))
+        act(m, "Typst 산출물 지우기…", None, self.clean_typst)
         m.addSeparator()
         act(m, "PDF에서 이 위치 보기(&V)", "Ctrl+Alt+F", self.forward_search)
         m.addSeparator()
@@ -20673,6 +20673,9 @@ class MainWindow(QMainWindow):
                 it.setData(0, Qt.UserRole + 1, "note")
                 if p.name in Workspace.COMPILE_NOTE_NAMES:
                     tip = "컴파일 참고 파일 — 클릭하면 내용을 훑어봅니다"
+                elif p.name == "ndhmd.typ":
+                    tip = ("ndhmd2typst 가 변환할 때마다 새로 쓰는 기본 함수 정의 — 고치지 마세요"
+                           "(꾸밈은 …-typst_style.typ). 클릭하면 내용을 훑어봅니다")
                 elif p.suffix.lower() == ".typ":
                     tip = ("Typst 꾸밈·스타일 파일 — 클릭하면 내용을 훑어보고, "
                            "우클릭으로 시스템 편집기로 열 수 있습니다")
@@ -23207,6 +23210,60 @@ class MainWindow(QMainWindow):
         self._typst_proc = proc
         proc.start(cmd[0], cmd[1:])
 
+    def typst_products(self, target: Path):
+        """(자동 생성물 목록, 꾸밈 파일 또는 None) — 지금 있는 것만. 꾸밈 파일 `-typst_style.typ` 은 처음
+        한 번만 만들고 사람이 고치므로 따로 다룬다."""
+        stem = target.stem
+        auto = [target.with_name("ndhmd.typ"), target.with_name(stem + "-typst.typ"),
+                target.with_name(stem + "-typst.pdf")]
+        style = target.with_name(stem + "-typst_style.typ")
+        return [f for f in auto if f.exists()], (style if style.exists() else None)
+
+    def clean_typst(self):
+        """Typst 변환이 만든 파일을 지운다(시험할 때 깨끗하게 다시 변환하려고). 꾸밈 파일은 고른 때만."""
+        if self._path is None:
+            QMessageBox.information(self, "Typst 산출물 지우기", "먼저 원고를 열어 주세요.")
+            return
+        if self._typst_proc is not None:
+            return
+        target = LabelIndex.book_files(self.index, self._path)[0]
+        auto, style = self.typst_products(target)
+        if not auto and style is None:
+            QMessageBox.information(self, "Typst 산출물 지우기", "지울 Typst 산출물이 없습니다.")
+            return
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Question)
+        box.setWindowTitle("Typst 산출물 지우기")
+        names = "\n".join("  " + f.name for f in auto) or "  (자동 생성물 없음)"
+        box.setText("다음 파일을 지웁니다. 되돌릴 수 없습니다.\n\n" + names)
+        cb = QCheckBox(f"꾸밈 파일 {style.name} 도 지운다 — 손으로 고친 꾸밈이 사라지고 다음 변환 때 새로 만든다"
+                       if style else "")
+        cb.setVisible(style is not None)
+        if style is not None:
+            box.setCheckBox(cb)
+        clean = box.addButton("지우기", QMessageBox.AcceptRole)
+        redo = box.addButton("지우고 다시 변환(PDF)", QMessageBox.AcceptRole)
+        cancel = box.addButton(QMessageBox.Cancel)
+        box.setDefaultButton(cancel)
+        box.exec()
+        picked = box.clickedButton()
+        if picked not in (clean, redo):
+            return
+        victims = list(auto) + ([style] if style is not None and cb.isChecked() else [])
+        failed = []
+        for f in victims:
+            try:
+                f.unlink()
+            except OSError as e:
+                failed.append(f"{f.name}: {e}")
+        self.refresh_drawer()
+        done = len(victims) - len(failed)
+        self.statusBar().showMessage(f"Typst 산출물 {done}개를 지웠습니다.", 5000)
+        if failed:
+            QMessageBox.warning(self, "Typst 산출물 지우기", "지우지 못한 파일이 있습니다:\n" + "\n".join(failed))
+        if picked is redo:
+            self.run_typst(True)
+
     def _typst_failed(self, proc):
         if proc is not self._typst_proc:
             return
@@ -23218,6 +23275,7 @@ class MainWindow(QMainWindow):
             return
         self._typst_proc = None
         raw = decode_subprocess_output(bytes(proc.readAllStandardOutput())).strip()
+        self.refresh_drawer()            # ndhmd.typ·꾸밈 파일이 새로 생겼을 수 있다(실패해도)
         if proc.exitCode() != 0 or not result.exists():
             ConsoleOutputDialog(self, "Typst 변환 실패", raw or "출력이 없습니다.").show()
             self.statusBar().showMessage("Typst 변환 실패", 5000)
@@ -26927,6 +26985,16 @@ _EN = {
     '이미 등록되어 있습니다: {} → {}': 'Already registered: {0} → {1}',
     '고칠 항목을 찾지 못했습니다(다른 곳에서 바뀌었을 수 있습니다).': 'The entry to edit was not found (it may have been changed elsewhere).',
     '사용자 한자 사전은 hanja_core.py 0.4.0 이상이 필요합니다 — ndhmdWriter.py 와 같은 폴더에 두세요.': 'The user hanja dictionary needs hanja_core.py 0.4.0 or later — put it in the same folder as ndhmdWriter.py.',
+    'Typst 산출물 지우기…': 'Delete Typst products…',
+    'Typst 산출물 지우기': 'Delete Typst products',
+    '지울 Typst 산출물이 없습니다.': 'There are no Typst products to delete.',
+    '다음 파일을 지웁니다. 되돌릴 수 없습니다.\n\n{}': 'These files will be deleted. This cannot be undone.\n\n{0}',
+    '꾸밈 파일 {} 도 지운다 — 손으로 고친 꾸밈이 사라지고 다음 변환 때 새로 만든다': 'Also delete the style file {0} — hand-made styling is lost and a new one is created at the next conversion',
+    '지우기': 'Delete',
+    '지우고 다시 변환(PDF)': 'Delete and convert again (PDF)',
+    'Typst 산출물 {}개를 지웠습니다.': 'Deleted {0} Typst products.',
+    '지우지 못한 파일이 있습니다:\n{}': 'Some files could not be deleted:\n{0}',
+    'ndhmd2typst 가 변환할 때마다 새로 쓰는 기본 함수 정의 — 고치지 마세요(꾸밈은 …-typst_style.typ). 클릭하면 내용을 훑어봅니다': 'Base function definitions that ndhmd2typst rewrites at every conversion — do not edit (styling goes in …-typst_style.typ). Click to preview',
     '책을 Typst 파일로 변환': 'Convert book to Typst file',
     '책을 Typst 거쳐 PDF로 변환': 'Convert book to PDF via Typst',
     'Typst 변환': 'Typst conversion',
