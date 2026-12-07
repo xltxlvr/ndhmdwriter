@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.16.0"
+__version__ = "0.16.1"
 
 from contextlib import contextmanager
 
@@ -1345,6 +1345,7 @@ class NdhmdHighlighter(QSyntaxHighlighter):
 
         # 줄머리 표지(인용/목록/설명목록/각주정의)는 흐리게, 내용은 본문색으로.
         opt_start = -1          # 목록 옵션 블록 `{!…}` 의 시작 위치(없으면 -1)
+        marker_span = None      # 목록 부호(`*` `-` `+`) 자리 — 강조 규칙이 걸치지 못하게 막는다
         if pos == 0:
             m = QUOTE_RE.match(text)
             if m:
@@ -1357,6 +1358,7 @@ class NdhmdHighlighter(QSyntaxHighlighter):
                         self.setFormat(len(mm.group(1)),
                                        mm.start(len(mm.groups())) - len(mm.group(1)),
                                        self.f_marker)
+                        marker_span = (len(mm.group(1)), mm.start(len(mm.groups())))
                         if self._gap_scale and self._gap_bullets:
                             self._paint_item_gap(text, mm.start(len(mm.groups())) - 1)
                         opt_start = mm.start(len(mm.groups()))
@@ -1378,6 +1380,11 @@ class NdhmdHighlighter(QSyntaxHighlighter):
 
         # 보호 구간: 인라인 코드 안쪽은 다른 규칙을 적용하지 않는다.
         protected = bytearray(n)
+        if marker_span:
+            # `* 가나다라 *마바사아*` 의 첫 `*` 는 목록 부호다. 변환기는 부호를 떼고 본문만 강조 규칙에
+            # 넣으므로, 부호가 이탤릭의 여는 `*` 로 잡히면 안 된다.
+            for i in range(*marker_span):
+                protected[i] = 1
 
         for m in INLINE_CODE_RE.finditer(text, pos):
             self.setFormat(m.start(), m.end() - m.start(), self.f_code_inline)
