@@ -5,7 +5,19 @@ toplevel: chapter
 setup: [articlelike.nmd,defaultnoto.nmd]
 classoption+: chapter
 preamble+: |
+  \ifluatex
+  \directlua{
+    luaotfload.add_fallback("fb", {
+      "Noto Color Emoji:mode=harf;",   % 이모지 (CBDT라서 harf 모드 필요)
+      "GFS Didot:mode=node;",          % polytonic 그리스어 (Noto Serif 등도 가능)
+      "Amiri:mode=node;",              % 꾸란 표기 기호
+    })
+  }
+  \setmainfont{Latin Modern Roman}[RawFeature={fallback=fb}]
+  \setmonofont{JuliaMono}[RawFeature={fallback=fb}]
+  \else
   \setmonofont{JuliaMono-Regular.ttf}
+  \fi
   \setmonohangulfont{Noto Sans Mono CJK KR}
   \usepackage[a4]{fapapersize}
   \usepackage{extkswdash}
@@ -18,7 +30,7 @@ preamble+: |
 mappingrule: |
   linecomment: true
   wavedash: FF5E
-compileoption: --missingchar
+compileoption: --lualatex --missingchar
 ---
 
 <!--TAGS: #ndhmdWriter #설명서 #reference #초고 -->
