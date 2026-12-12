@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.16.2"
+__version__ = "0.16.4"
 
 from contextlib import contextmanager
 
@@ -3689,9 +3689,39 @@ def md_comment_spans(text: str) -> list:
     return [m.span() for m in _MD_COMMENT_RE.finditer("\n".join(masked))]
 
 
-def mask_md_comments(text: str) -> str:
-    """주석 안의 글자를 공백으로 바꾼다(길이·줄 구분은 그대로). 포함 줄을 찾을 때 쓴다."""
-    spans = md_comment_spans(text)
+def md_fence_spans(text: str) -> list:
+    """코드 펜스(여는 줄~닫는 줄, 닫히지 않으면 끝까지)가 차지하는 (시작, 끝) 구간들.
+    ndhmd4tex 는 펜스 안의 `{{…}}` 를 포함으로 펴지 않고 글자 그대로 두므로
+    (0.29.0 에서 확인), 포함을 찾는 모든 곳에서 이 구간을 제외한다."""
+    if "```" not in text:
+        return []
+    spans, in_fence, flen, start, pos = [], False, 0, 0, 0
+    for line in text.split("\n"):
+        end = pos + len(line)
+        if in_fence:
+            m = _MD_FENCE_CLOSE_RE.match(line)
+            if m and len(m.group(1)) >= flen:
+                in_fence = False
+                spans.append((start, end))
+        else:
+            m = _MD_FENCE_OPEN_RE.match(line)
+            if m:
+                in_fence, flen, start = True, len(m.group(1)), pos
+        pos = end + 1
+    if in_fence:
+        spans.append((start, len(text)))
+    return spans
+
+
+def md_noninclude_spans(text: str) -> list:
+    """{{포함}} 으로 읽으면 안 되는 구간: 주석 + 코드 펜스."""
+    return sorted(md_comment_spans(text) + md_fence_spans(text))
+
+
+def mask_md_comments(text: str, fences: bool = False) -> str:
+    """주석 안의 글자를 공백으로 바꾼다(길이·줄 구분은 그대로). 포함 줄을 찾을 때 쓴다.
+    fences=True 이면 코드 펜스 안도 함께 가린다(포함 줄 찾기는 항상 이쪽)."""
+    spans = md_noninclude_spans(text) if fences else md_comment_spans(text)
     if not spans:
         return text
     out, pos = [], 0
@@ -3732,7 +3762,7 @@ class BookIndex:
     def read_includes(path: Path) -> list:
         """파일에 줄 단위로 적힌 {{이름}} 들을 순서대로 돌려준다."""
         try:
-            lines = mask_md_comments(read_manuscript(path)).splitlines()   # 주석 안은 무시
+            lines = mask_md_comments(read_manuscript(path), True).splitlines()   # 주석·코드 펜스 안은 무시
         except (OSError, UnicodeDecodeError):
             return []
         out = []
@@ -3824,7 +3854,7 @@ class BookIndex:
         except (OSError, UnicodeDecodeError):
             return False
         lines = text.splitlines()
-        masked = mask_md_comments(text).splitlines()      # 주석 안의 {{}} 줄은 포함이 아니므로 건드리지 않는다
+        masked = mask_md_comments(text, True).splitlines()      # 주석·코드 펜스 안의 {{}} 줄은 포함이 아니므로 건드리지 않는다
         if len(masked) != len(lines):
             masked = lines
         keep, slot = [], None
@@ -9023,6 +9053,42 @@ def have_qtpdf() -> bool:
         return False
 
 
+class ThebibDialog(QDialog):
+    """컴파일 ▶ 문헌 목록(thebibliography) 뽑기 의 결과 창. 읽기 전용 + 복사.
+    투고용으로 `\\begin{thebibliography}…\\end{thebibliography}` 를 논문 끝에 붙여 넣을 때 쓴다."""
+
+    def __init__(self, window: "MainWindow", path: Path, text: str, note: str = ""):
+        super().__init__(window, Qt.Tool)
+        self.path = path
+        self.setWindowTitle(f"문헌 목록 — {path.name}")
+        self.resize(720, 520)
+        box = QVBoxLayout(self)
+        if note:
+            lab = QLabel(note)
+            lab.setWordWrap(True)
+            box.addWidget(lab)
+        self.edit = QTextEdit()
+        self.edit.setReadOnly(True)
+        self.edit.setStyleSheet("font-family: monospace;")
+        self.edit.setPlainText(text)
+        box.addWidget(self.edit, 1)
+        copy_btn = QPushButton("전체 복사")
+        copy_btn.clicked.connect(self._copy)
+        open_btn = QPushButton("시스템 프로그램으로 열기")
+        open_btn.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.path))))
+        close_btn = QPushButton("닫기")
+        close_btn.clicked.connect(self.close)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        for b in (copy_btn, open_btn, close_btn):
+            row.addWidget(b)
+        box.addLayout(row)
+
+    def _copy(self):
+        QApplication.clipboard().setText(self.edit.toPlainText())
+
+
 class FilePeekDialog(QDialog):
     """서랍의 자료 창고·하위 폴더 항목 우클릭 ▸ 훑어보기.
 
@@ -9216,7 +9282,7 @@ def flatten_all_includes(text: str, base_dir: Path, _depth: int = 0, _seen=None)
     if _depth > 8:
         return text, missing
 
-    skip = md_comment_spans(text)           # 주석 안의 {{}} 는 펴지 않고 그대로 둔다
+    skip = md_noninclude_spans(text)        # 주석·코드 펜스 안의 {{}} 는 펴지 않고 그대로 둔다
 
     def repl(m):
         if any(a <= m.start() < b for a, b in skip):
@@ -16672,7 +16738,7 @@ def split_chapter_sections(text: str, level: int | None = None, rx=None):
     lines, heads, tail = _scan_headings(text, rx)
     if not heads:
         return None
-    mlines = mask_md_comments(text).split("\n")      # 주석 안의 {{}} 줄은 포함으로 세지 않는다
+    mlines = mask_md_comments(text, True).split("\n")      # 주석·코드 펜스 안의 {{}} 줄은 포함으로 세지 않는다
     if len(mlines) != len(lines):
         mlines = lines
     top = level if level is not None else min(h[1] for h in heads)
@@ -19341,6 +19407,7 @@ class MainWindow(QMainWindow):
         self.typst_tool = Ndhmd2typstTool(self._settings, self.tool)
         self._typst_proc = None
         self._last_typst = None
+        self._thebib_proc = None
         self._lint_proc = None
         self._compile_proc = None
         self._compile_target = None
@@ -19743,6 +19810,7 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         act(m, "PDF에서 이 위치 보기(&V)", "Ctrl+Alt+F", self.forward_search)
         m.addSeparator()
+        act(m, "문헌 목록(thebibliography) 뽑기…", None, self.run_thebib)
         act(m, "작업공간 청소(&C)…", None, self.clean_workspace)
 
         m = self.menuBar().addMenu("설정(&S)")
@@ -20085,7 +20153,7 @@ class MainWindow(QMainWindow):
             return "", []
         missing = []
         child_names = {c.name for c in node.children}
-        skip = md_comment_spans(text)
+        skip = md_noninclude_spans(text)
 
         def repl(m):
             if any(a <= m.start() < b for a, b in skip):
@@ -22610,7 +22678,7 @@ class MainWindow(QMainWindow):
             if dropped:
                 dropped_all.append(f"  · {p.name}: {', '.join(sorted(set(dropped)))}")
         out, used = [], set()
-        for line, mline in zip(text.split("\n"), mask_md_comments(text).split("\n")):
+        for line, mline in zip(text.split("\n"), mask_md_comments(text, True).split("\n")):
             m = INCLUDE_LINE_RE.match(mline)
             rp = (doc.parent / m.group(1).strip()).resolve() if m else None
             if rp in contents:
@@ -23209,6 +23277,131 @@ class MainWindow(QMainWindow):
         proc.errorOccurred.connect(lambda e, p=proc: self._typst_failed(p))
         self._typst_proc = proc
         proc.start(cmd[0], cmd[1:])
+
+    # -- 문헌 목록 뽑기 (bbl2bibitem.lua) ---------------------------------------------
+
+    def bbl2bibitem_script(self, book_dir: Path | None = None) -> Path | None:
+        """bbl2bibitem.lua 를 찾는다: 책 폴더 바로 안 → 저장해 둔 위치 → ndhmd4tex 의 resources 관례 자리 →
+        도구가 놓인 폴더. ndhmd2html 의 --bibharvest 가 쓰는 것과 같은 파일이다."""
+        if book_dir is not None and (book_dir / "bbl2bibitem.lua").is_file():
+            return book_dir / "bbl2bibitem.lua"
+        saved = self._settings.value("tool/bbl2bibitem", "", type=str)
+        if saved and Path(saved).is_file():
+            return Path(saved)
+        bases = []
+        for d in os.environ.get("NDHMARKDOWN_RESOURCE_DIRECTORY", "").split(os.pathsep):
+            if d.strip():
+                bases.append(Path(d.strip()))
+        home = Path.home()
+        bases += [home / "Library" / "ndhmd4tex" / "resources", home / "ndhmd4tex" / "resources",
+                  home / ".config" / "ndhmd4tex" / "resources"]
+        for t in (self.tool, self.html_tool):
+            tp = t.path()
+            if tp is not None:
+                bases += [tp.parent / "resources", tp.parent]
+        for base in bases:
+            if not base.is_dir():
+                continue
+            level = [base]
+            for _ in range(4):                       # 얕은 곳부터, 깊이 4 까지만
+                level.sort(key=str)
+                for d in level:
+                    if (d / "bbl2bibitem.lua").is_file():
+                        return d / "bbl2bibitem.lua"
+                nxt = []
+                for d in level:
+                    try:
+                        nxt.extend(x for x in d.iterdir() if x.is_dir())
+                    except OSError:
+                        pass
+                level = nxt
+        return None
+
+    def run_thebib(self):
+        """책 루트의 .bbl 에서 thebibliography 환경만 뽑아 보여 준다(투고용). biber 형식이면
+        bbl2bibitem.lua 를 texlua 로 돌려 <이름>-thebib.tex 를 만든다(HTML 변환이 쓰는 그 파일).
+        bibtex 형식 .bbl 은 이미 thebibliography 이므로 그대로 보여 준다."""
+        if self._path is None:
+            QMessageBox.information(self, "문헌 목록", "먼저 원고를 열어 주세요.")
+            return
+        if self._thebib_proc is not None:
+            return
+        root = LabelIndex.book_files(self.index, self._path)[0]
+        bbl, tex = root.with_suffix(".bbl"), root.with_suffix(".tex")
+        if not bbl.is_file():
+            QMessageBox.information(
+                self, "문헌 목록",
+                f"{bbl.name} 이(가) 없습니다. 먼저 책을 컴파일해 .bbl 을 만들어 주세요(biblatex + biber).")
+            return
+        try:
+            btext = bbl.read_text(encoding="utf-8", errors="replace")
+        except OSError as e:
+            QMessageBox.warning(self, "문헌 목록", f"{bbl.name} 을(를) 읽지 못했습니다: {e}")
+            return
+        if "\\begin{thebibliography}" in btext:
+            ThebibDialog(self, bbl, btext, f"{bbl.name} 은(는) 이미 thebibliography 형식입니다.").show()
+            return
+        if "\\entry{" not in btext:
+            QMessageBox.information(self, "문헌 목록", f"{bbl.name} 에서 문헌 항목을 찾지 못했습니다.")
+            return
+        texlua = shutil.which("texlua")
+        if texlua is None:
+            QMessageBox.information(self, "문헌 목록", "texlua 를 PATH 에서 찾지 못했습니다(TeX 배포판이 필요합니다).")
+            return
+        if not tex.is_file():
+            QMessageBox.information(
+                self, "문헌 목록",
+                f"{tex.name} 이(가) 없습니다. bbl2bibitem.lua 는 이전 컴파일이 만든 .tex 를 필요로 합니다. 먼저 책을 컴파일해 주세요.")
+            return
+        script = self.bbl2bibitem_script(root.parent)
+        if script is None:
+            QMessageBox.information(self, "bbl2bibitem.lua 를 찾지 못했습니다",
+                                    "ndhmd4tex 의 resources 폴더 등에서 찾지 못했습니다. 위치를 지정해 주세요.")
+            name, _ = QFileDialog.getOpenFileName(self, "bbl2bibitem.lua 위치", str(Path.home()),
+                                                  "bbl2bibitem (bbl2bibitem.lua);;모든 파일 (*)")
+            if not name:
+                return
+            self._settings.setValue("tool/bbl2bibitem", name)
+            script = Path(name)
+        out = bbl.with_name(bbl.stem + "-thebib.tex")
+        self.statusBar().showMessage(f"{bbl.name} → thebibliography 만드는 중…")
+        proc = QProcess(self)
+        proc.setWorkingDirectory(str(root.parent))
+        proc.setProcessChannelMode(QProcess.MergedChannels)
+        proc.finished.connect(lambda code, stt, p=proc, o=out: self._thebib_finished(p, o))
+        proc.errorOccurred.connect(lambda e, p=proc: self._thebib_failed(p))
+        self._thebib_proc = proc
+        proc.start(texlua, [str(script), str(tex), "-o", str(out)])
+
+    def _thebib_failed(self, proc):
+        if proc is not self._thebib_proc:
+            return
+        self._thebib_proc = None
+        self.statusBar().clearMessage()
+        QMessageBox.warning(self, "실행 실패", "texlua 를 실행하지 못했습니다.")
+
+    def _thebib_finished(self, proc, out: Path):
+        if proc is not self._thebib_proc:
+            return
+        self._thebib_proc = None
+        raw = decode_subprocess_output(bytes(proc.readAllStandardOutput())).strip()
+        self.refresh_drawer()
+        if proc.exitCode() != 0 or not out.is_file():
+            self.statusBar().showMessage("문헌 목록을 만들지 못했습니다.")
+            box = QMessageBox(QMessageBox.Warning, "문헌 목록", "문헌 목록을 만들지 못했습니다.", parent=self)
+            if raw:
+                box.setDetailedText(raw)
+            box.exec()
+            return
+        try:
+            text = read_manuscript(out)
+        except (OSError, UnicodeDecodeError) as e:
+            QMessageBox.warning(self, "문헌 목록", f"{out.name} 을(를) 읽지 못했습니다: {e}")
+            return
+        self.statusBar().showMessage(f"{out.name} 을(를) 만들었습니다.")
+        ThebibDialog(self, out, text,
+                     f"{out.name} — 책 폴더에 저장했습니다(HTML 변환이 쓰는 파일과 같습니다)."
+                     + (f"\n{raw.splitlines()[-1]}" if raw else "")).show()
 
     def typst_products(self, target: Path):
         """(자동 생성물 목록, 꾸밈 파일 또는 None) — 지금 있는 것만. 꾸밈 파일 `-typst_style.typ` 은 처음
@@ -26986,6 +27179,24 @@ _EN = {
     '고칠 항목을 찾지 못했습니다(다른 곳에서 바뀌었을 수 있습니다).': 'The entry to edit was not found (it may have been changed elsewhere).',
     '사용자 한자 사전은 hanja_core.py 0.4.0 이상이 필요합니다 — ndhmdWriter.py 와 같은 폴더에 두세요.': 'The user hanja dictionary needs hanja_core.py 0.4.0 or later — put it in the same folder as ndhmdWriter.py.',
     'Typst 산출물 지우기…': 'Delete Typst products…',
+    '문헌 목록(thebibliography) 뽑기…': 'Extract thebibliography…',
+    '문헌 목록': 'Bibliography',
+    '문헌 목록 — {}': 'Bibliography — {0}',
+    '전체 복사': 'Copy all',
+    '{} 은(는) 이미 thebibliography 형식입니다.': '{0} is already in thebibliography format.',
+    '{} 이(가) 없습니다. 먼저 책을 컴파일해 .bbl 을 만들어 주세요(biblatex + biber).': '{0} does not exist. Compile the book first to create the .bbl (biblatex + biber).',
+    '{} 에서 문헌 항목을 찾지 못했습니다.': 'No bibliography entries were found in {0}.',
+    'texlua 를 PATH 에서 찾지 못했습니다(TeX 배포판이 필요합니다).': 'texlua was not found on PATH (a TeX distribution is required).',
+    '{} 이(가) 없습니다. bbl2bibitem.lua 는 이전 컴파일이 만든 .tex 를 필요로 합니다. 먼저 책을 컴파일해 주세요.': '{0} does not exist. bbl2bibitem.lua needs the .tex made by a previous compile. Compile the book first.',
+    'bbl2bibitem.lua 를 찾지 못했습니다': 'bbl2bibitem.lua was not found',
+    'ndhmd4tex 의 resources 폴더 등에서 찾지 못했습니다. 위치를 지정해 주세요.': 'It was not found in the ndhmd4tex resources folder or elsewhere. Please point to it.',
+    'bbl2bibitem.lua 위치': 'Location of bbl2bibitem.lua',
+    'bbl2bibitem (bbl2bibitem.lua);;모든 파일 (*)': 'bbl2bibitem (bbl2bibitem.lua);;All files (*)',
+    '{} → thebibliography 만드는 중…': '{0} → building thebibliography…',
+    'texlua 를 실행하지 못했습니다.': 'Could not run texlua.',
+    '문헌 목록을 만들지 못했습니다.': 'Could not build the bibliography.',
+    '{} 을(를) 만들었습니다.': 'Created {0}.',
+    '{} — 책 폴더에 저장했습니다(HTML 변환이 쓰는 파일과 같습니다).': '{0} — saved in the book folder (the same file HTML conversion uses).',
     'Typst 산출물 지우기': 'Delete Typst products',
     '지울 Typst 산출물이 없습니다.': 'There are no Typst products to delete.',
     '다음 파일을 지웁니다. 되돌릴 수 없습니다.\n\n{}': 'These files will be deleted. This cannot be undone.\n\n{0}',
