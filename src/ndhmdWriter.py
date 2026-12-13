@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.16.5"
+__version__ = "0.16.6"
 
 from contextlib import contextmanager
 
@@ -4929,8 +4929,19 @@ class LabelIndex:
             seen.add((label, no))
             hits.append(LabelHit(label, kind, no, context.strip()[:80], path))
 
+        # 프론트매터(첫 줄 `---` ~ 닫는 줄)는 YAML/TeX 머리말이지 본문이 아니다. 매크로 정의의
+        # `\\newcommand{\\x}[1]{\\textbf{#1}}` 속 `{#1}` 이 인라인 라벨처럼 보이므로 통째로 건너뛴다.
+        front_end = -1
+        if lines and FRONTMATTER_OPEN_RE.match(lines[0]):
+            for j in range(1, len(lines)):
+                if FRONTMATTER_CLOSE_RE.match(lines[j]):
+                    front_end = j
+                    break
+
         for i, raw in enumerate(lines):
             no = i + 1
+            if i <= front_end:
+                continue
 
             # 코드펜스 안은 통째로 건너뛴다.
             m = FENCE_CLOSE_RE.match(raw)

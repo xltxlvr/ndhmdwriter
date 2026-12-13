@@ -1,6 +1,6 @@
 ---
 title: ndhmdWriter 사용자 설명서 (참조편) — 초고
-author: ndhmdWriter 0.16.5 기준
+author: ndhmdWriter 0.16.6 기준
 toplevel: chapter
 setup: [articlelike.nmd,defaultnoto.nmd]
 classoption+: chapter
@@ -788,7 +788,7 @@ Qt 표준 항목(실행 취소·다시 실행·잘라내기·복사·붙여넣�
 
 ### 라벨로 인정하는 것 {#sec:label-sources}
 
-코드펜스 안과 인라인 코드 안의 `{#id}`는 예시로 보고 무시한다. 한 줄에서 첫 번째로 맞는 규칙 하나만 쓰인다.
+코드펜스 안과 인라인 코드 안의 `{#id}`는 예시로 보고 무시한다. front matter(첫 줄 `---`부터 닫는 줄까지)도 훑지 않는다(0.16.6) — 머리말의 `\newcommand{\x}[1]{\textbf{#1}}` 속 `{#1}`이 라벨로 뜨던 문제. 한 줄에서 첫 번째로 맞는 규칙 하나만 쓰인다.
 
 \noindent\begin{tblr}{
   colspec = {X[1,l,m] X[1,l,m] X[1,l,m]},
