@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.16.4"
+__version__ = "0.16.5"
 
 from contextlib import contextmanager
 
@@ -24888,19 +24888,39 @@ class MainWindow(QMainWindow):
         # 현재 파일 안의 일치도 같이 칠해 둔다.
         self.editor.set_search_matches(list(self._iter_matches()))
 
-    #: $1, ${1} 을 파이썬 re.sub 이 알아듣는 \g<n> 로 바꾼다. 이미
-    #: 파이썬 식(\1)으로 쓴 것은 re.subn() 이 스스로 알아서 처리하므로
-    #: 안 건드린다 — $ 로 시작하는 것만 본다.
-    _DOLLAR_GROUP_RE = re.compile(r"\$\{(\d+)\}|\$(\d+)")
+    def _workspace_sub(self, rx, text: str, new: str, regex_mode: bool):
+        """작업공간 바꾸기 한 파일분. (바뀐 글, 바꾼 곳 수) 를 준다.
+        평문 모드면 바꿀 말을 있는 그대로(역슬래시도 글자 그대로) 넣는다. 정규식 모드면 현재 파일
+        바꾸기와 같은 표기를 쓴다 — \\n 줄바꿈, \\t 탭, \\\\ 역슬래시 하나, $1 ${1} \\1 캡처 그룹.
+        파이썬 re 의 치환 문자열 문법(\\c 같은 것이 오류)은 쓰지 않는다."""
+        if not regex_mode:
+            return rx.subn(lambda m: new, text)
+
+        def repl(m):
+            return self._REPL_TOKEN_RE.sub(lambda mo: self._expand_token_py(m, mo), new)
+
+        return rx.subn(repl, text)
+
+    @staticmethod
+    def _expand_token_py(m, mo) -> str:
+        t = mo.group(0)
+        if t == "\\\\":
+            return "\\"
+        if t == "\\n":
+            return "\n"
+        if t == "\\t":
+            return "\t"
+        n = int(mo.group(1) or mo.group(2) or mo.group(3))
+        if n > m.re.groups:
+            return t         # 없는 그룹 참조 — 그대로 둔다(현재 파일 바꾸기와 같다)
+        return m.group(n) or ""
 
     def _replace_all_workspace(self):
         rx = self._compile_needle()
         if rx is None:
             return
         new = self.find_bar.replace_text()
-        if self.find_bar.use_regex():
-            new = self._DOLLAR_GROUP_RE.sub(
-                lambda m: f"\\g<{m.group(1) or m.group(2)}>", new)
+        regex_mode = self.find_bar.use_regex()
 
         # 열려 있는 파일이 더러우면 디스크와 어긋난다. 먼저 저장시킨다.
         if self._dirty and self._path is not None:
@@ -24919,10 +24939,7 @@ class MainWindow(QMainWindow):
                 text = read_manuscript(path)
             except (OSError, UnicodeDecodeError):
                 continue
-            try:
-                new_text, n = rx.subn(new, text)
-            except re.error:
-                continue   # 없는 그룹을 \g<n> 으로 참조하는 등 — 이 파일은 건너뛴다
+            new_text, n = self._workspace_sub(rx, text, new, regex_mode)
             if n:
                 targets.append((path, new_text, n))
 
