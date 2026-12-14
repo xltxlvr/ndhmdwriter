@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.16.6"
+__version__ = "0.17.0"
 
 from contextlib import contextmanager
 
@@ -9062,6 +9062,271 @@ def have_qtpdf() -> bool:
         return True
     except ImportError:
         return False
+
+
+# ===========================================================================
+# 작업공간 zip 묶기 — 원고 자체만 (산출물·숨김·위치 의존 파일 제외)
+# ===========================================================================
+
+#: 최상위에서 "그림"으로 받아들이는 확장자. 하위 폴더 안은 확장자를 가리지 않는다.
+ZIP_FIGURE_SUFFIXES = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".pdf", ".eps", ".webp",
+                       ".tif", ".tiff", ".bmp", ".ai", ".emf", ".wmf")
+#: 컴파일·미리보기가 남기는 부산물. 위치가 바뀌면 의미가 없거나 다시 만들어지는 것들이다.
+ZIP_BYPRODUCT_SUFFIXES = (".aux", ".log", ".toc", ".lof", ".lot", ".out", ".bbl", ".blg", ".bcf",
+                          ".idx", ".ilg", ".ind", ".fls", ".fdb_latexmk", ".xdv", ".nav", ".snm",
+                          ".vrb", ".nmdsync", ".synctex", ".run.xml", ".synctex.gz")
+ZIP_JUNK_NAMES = {"thumbs.db", "desktop.ini", ".ds_store"}
+ZIP_REMOTE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]+:")      # http:, data: … (C: 같은 한 글자는 드라이브)
+ZIP_ABS_RE = re.compile(r"^(?:[/\\~]|[A-Za-z]:[/\\])")
+ZIP_REFDEF_RE = re.compile(r"^\[(?!\^)[^\[\]]+\]:\s*(\S+)", re.M)
+
+
+def _zip_outside_refs(root: Path, manuscripts: list) -> list:
+    """원고가 작업공간 "밖"을 가리키는 경로(그림·graphicspath·setup)를 [(원고 상대 경로, 참조)] 로.
+    zip 을 풀면 닿지 않는 참조이므로 경고만 한다(고치는 것은 저자 몫)."""
+    found, seen = [], set()
+    root_r = root.resolve()
+
+    def check(base: Path, ref: str, rel: str):
+        ref = ref.strip().strip("{}\"'<>").strip()
+        if not ref or ZIP_REMOTE_RE.match(ref):
+            return
+        if ZIP_ABS_RE.match(ref):
+            outside = True
+        else:
+            try:
+                (base / ref).resolve().relative_to(root_r)
+                outside = False
+            except (ValueError, OSError):
+                outside = True
+        if outside and (rel, ref) not in seen:
+            seen.add((rel, ref))
+            found.append((rel, ref))
+
+    for path in manuscripts:
+        rel = str(path.relative_to(root)).replace(os.sep, "/")
+        try:
+            text = read_manuscript(path)
+        except (OSError, UnicodeDecodeError):
+            continue
+        fm = FRONTMATTER_RE.match(text)
+        if fm:
+            try:
+                import yaml
+                data = yaml.safe_load(fm.group(1))
+            except Exception:
+                data = None
+            if isinstance(data, dict):
+                gp = data.get("graphicspath")
+                for ref in ([gp] if isinstance(gp, str) else gp if isinstance(gp, list) else []):
+                    check(path.parent, str(ref), rel)
+                if isinstance(data.get("setup"), str):
+                    check(path.parent, data["setup"], rel)
+        masked = mask_md_comments(text, True)
+        for m in FIGURE_RE.finditer(masked):
+            check(path.parent, m.group(2), rel)
+        for m in ZIP_REFDEF_RE.finditer(masked):
+            check(path.parent, m.group(1), rel)
+    return found
+
+
+def plan_workspace_zip(ws: "Workspace", include_notes: bool = False, include_assets: bool = False) -> dict:
+    """zip 에 넣을 파일을 가른다. {"files": [(경로, 작업공간 상대 경로)], "skipped": [(상대 경로, 이유)],
+    "outside": [(원고, 참조)]}. 화면·파일 쓰기와 무관한 순수 함수다.
+
+    포함: 원고, 부속 파일, .sty/.cls/.tex(원고에서 변환된 것 제외)/.typ(변환 결과 제외), 그림류,
+    하위 폴더 안의 파일(숨김·산출물 제외). 제외: 숨김 파일·폴더(`.ndhmd` 는 선택), 컴파일 부산물,
+    원고와 같은 이름의 .tex/.pdf/.html(변환 결과), `_build` `_images` `_external` `_export`,
+    `_assets`(선택), 알 수 없는 종류의 최상위 파일, zip 파일."""
+    root = ws.root
+    files, skipped = [], []
+    ms_cache = {}
+
+    def manuscript_stems(d: Path) -> set:
+        if d not in ms_cache:
+            try:
+                ms_cache[d] = {f.stem for f in d.iterdir()
+                               if f.is_file() and f.suffix.lower() in Workspace.SUFFIXES
+                               and f.name not in Workspace.COMPILE_NOTE_NAMES}
+            except OSError:
+                ms_cache[d] = set()
+        return ms_cache[d]
+
+    def skip(rel, why):
+        skipped.append((rel, why))
+
+    def classify(path: Path, rel: str, top: bool):
+        name, low = path.name, path.name.lower()
+        if name.startswith("."):
+            return "숨김 파일"
+        if low in ZIP_JUNK_NAMES or name.endswith("~") or name.startswith("~$") \
+                or low.endswith((".tmp", ".swp", ".bak")):
+            return "임시·시스템 파일"
+        if low.endswith(".zip"):
+            return "zip 파일"
+        if low.endswith(ZIP_BYPRODUCT_SUFFIXES):
+            return "컴파일 부산물"
+        if name in Workspace.COMPILE_NOTE_NAMES:
+            return "컴파일 참고(산출물)"
+        if name == "ndhmd.typ":
+            return "Typst 기본 함수(변환할 때마다 새로 씀)"
+        suffix = path.suffix.lower()
+        stems = manuscript_stems(path.parent)
+        if suffix in (".tex", ".pdf", ".html", ".htm", ".typ"):
+            stem = path.stem
+            if stem in stems:
+                return "원고에서 만든 결과"
+            for tail in ("-thebib", "-typst"):
+                if stem.endswith(tail) and stem[:-len(tail)] in stems:
+                    return "원고에서 만든 결과"
+        if top and suffix not in (*Workspace.SUFFIXES, *Workspace.AUX_SUFFIXES, ".sty", ".cls",
+                                  ".tex", ".typ", *ZIP_FIGURE_SUFFIXES):
+            return "알 수 없는 종류(최상위)"
+        return None
+
+    top_skip = {".git", ".svn", "_build", "_images", "_external", "_export"}
+    for dirpath, dirnames, filenames in os.walk(root):
+        d = Path(dirpath)
+        at_top = d == root
+        keep = []
+        for dn in sorted(dirnames):
+            rel_dir = str((d / dn).relative_to(root)).replace(os.sep, "/")
+            if dn == ".ndhmd" and at_top:
+                if include_notes:
+                    keep.append(dn)
+                else:
+                    skip(rel_dir + "/", "Writer 메모·태그·시놉시스(선택)")
+            elif dn == Workspace.ASSETS_DIR and at_top:
+                if include_assets:
+                    keep.append(dn)
+                else:
+                    skip(rel_dir + "/", "자료 창고(선택)")
+            elif dn.startswith("."):
+                skip(rel_dir + "/", "숨김 폴더")
+            elif dn in ("__pycache__", "__MACOSX"):
+                skip(rel_dir + "/", "시스템 폴더")
+            elif at_top and dn in top_skip:
+                skip(rel_dir + "/", "산출물·캐시 폴더")
+            else:
+                keep.append(dn)
+        dirnames[:] = keep
+        in_notes = at_top is False and d.relative_to(root).parts[0] == ".ndhmd"
+        for fn in sorted(filenames):
+            path = d / fn
+            rel = str(path.relative_to(root)).replace(os.sep, "/")
+            if in_notes:
+                files.append((path, rel))
+                continue
+            why = classify(path, rel, at_top)
+            if why:
+                skip(rel, why)
+            else:
+                files.append((path, rel))
+    files.sort(key=lambda t: t[1])
+    manuscripts = [p for p, rel in files if p.suffix.lower() in Workspace.SUFFIXES]
+    return {"files": files, "skipped": skipped, "outside": _zip_outside_refs(root, manuscripts)}
+
+
+def write_workspace_zip(dest: Path, top: str, files: list):
+    """files [(경로, 상대 경로)] 를 `top/…` 아래에 담아 dest 에 쓴다. 이름은 NFC 로 통일한다
+    (macOS 는 한글 파일명을 풀어 쓰는 NFD 라, 그대로면 Windows 에서 자모가 갈라져 보인다).
+    끝까지 쓴 뒤에만 이름을 바꿔 놓으므로 도중에 실패해도 기존 파일은 안전하다.
+    (쓴 파일 수, 못 읽은 파일 목록)을 돌려준다."""
+    import zipfile
+    tmp = dest.with_name(dest.name + ".part")
+    written, failed = 0, []
+    try:
+        with zipfile.ZipFile(tmp, "w", zipfile.ZIP_DEFLATED) as zf:
+            for path, rel in files:
+                arc = unicodedata.normalize("NFC", f"{top}/{rel}")
+                try:
+                    zi = zipfile.ZipInfo.from_file(path, arc, strict_timestamps=False)
+                    zi.compress_type = zipfile.ZIP_DEFLATED
+                    with open(path, "rb") as src, zf.open(zi, "w") as out:
+                        shutil.copyfileobj(src, out)
+                    written += 1
+                except OSError as e:
+                    failed.append(f"{rel} ({e})")
+        os.replace(tmp, dest)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return written, failed
+
+
+class ZipExportDialog(QDialog):
+    """파일 ▶ 내보내기 ▶ 작업공간을 zip으로 묶기 — 무엇이 들어가고 빠지는지 미리 보여 준다."""
+
+    def __init__(self, window: "MainWindow", ws: "Workspace"):
+        super().__init__(window)
+        self.ws = ws
+        self.plan = {"files": [], "skipped": [], "outside": []}
+        self.setWindowTitle("작업공간을 zip으로 묶기")
+        self.resize(680, 560)
+        box = QVBoxLayout(self)
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        box.addWidget(self.summary)
+        self.cb_notes = QCheckBox("Writer 메모·태그·시놉시스·약어 슬롯(.ndhmd) 포함")
+        self.cb_notes.setToolTip("작업공간의 점 폴더 .ndhmd 안에 저장된 것들입니다. 백업이나 다른 컴퓨터로 옮길 때 켜세요.")
+        self.cb_assets = QCheckBox("자료 창고(_assets) 포함")
+        for cb in (self.cb_notes, self.cb_assets):
+            cb.toggled.connect(self.refresh)
+            box.addWidget(cb)
+        self.view = QTextEdit()
+        self.view.setReadOnly(True)
+        self.view.setStyleSheet("font-family: monospace;")
+        box.addWidget(self.view, 1)
+        row = QHBoxLayout()
+        row.addStretch(1)
+        self.ok_btn = QPushButton("저장 위치 고르기…")
+        self.ok_btn.setDefault(True)
+        self.ok_btn.clicked.connect(self.accept)
+        cancel = QPushButton("취소")
+        cancel.clicked.connect(self.reject)
+        row.addWidget(self.ok_btn)
+        row.addWidget(cancel)
+        box.addLayout(row)
+        self.refresh()
+
+    def refresh(self, *_):
+        self.plan = plan = plan_workspace_zip(self.ws, self.cb_notes.isChecked(), self.cb_assets.isChecked())
+        files, skipped, outside = plan["files"], plan["skipped"], plan["outside"]
+        total = 0
+        for p, _rel in files:
+            try:
+                total += p.stat().st_size
+            except OSError:
+                pass
+        self.summary.setText(
+            f"{self.ws.name} — 포함 {len(files)}개 ({total / 1048576:.1f} MB), 제외 {len(skipped)}개."
+            + (f"\n⚠ 작업공간 밖을 가리키는 참조 {len(outside)}개 — zip 을 풀면 닿지 않습니다." if outside else ""))
+        out = []
+        if outside:
+            out.append(_T("⚠ 작업공간 밖을 가리키는 참조 (zip 에는 담기지 않습니다)"))
+            out += [f"  {rel}  →  {ref}" for rel, ref in outside[:40]]
+            if len(outside) > 40:
+                out.append(_T(f"  … 외 {len(outside) - 40}개"))
+            out.append("")
+        out.append(_T("제외한 것"))
+        groups = {}
+        for rel, why in skipped:
+            groups.setdefault(why, []).append(rel)
+        for why, rels in groups.items():
+            out.append(_T(f"  [{_T(why)}] {len(rels)}개"))
+            out += [f"      {r}" for r in rels[:8]]
+            if len(rels) > 8:
+                out.append(_T(f"      … 외 {len(rels) - 8}개"))
+        out.append("")
+        out.append(_T("포함한 것"))
+        out += [f"  {rel}" for _p, rel in files[:400]]
+        if len(files) > 400:
+            out.append(_T(f"  … 외 {len(files) - 400}개"))
+        self.view.setPlainText("\n".join(out))
+        self.ok_btn.setEnabled(bool(files))
 
 
 class ThebibDialog(QDialog):
@@ -19620,6 +19885,8 @@ class MainWindow(QMainWindow):
         export_menu = m.addMenu("내보내기")
         export_menu.addAction("한 개 파일로 내보내기…").triggered.connect(self.export_as_one_file)
         export_menu.addAction("장별 파일로 내보내기…").triggered.connect(self.export_as_chapter_files)
+        export_menu.addSeparator()
+        export_menu.addAction("작업공간을 zip으로 묶기…").triggered.connect(self.export_workspace_zip)
         m.addSeparator()
         act(m, "닫기(&Q)", QKeySequence.Quit, self.close)
 
@@ -20056,6 +20323,47 @@ class MainWindow(QMainWindow):
             return chosen   # 이미 _export 안 -- 그대로
         except ValueError:
             return export_root / chosen.name
+
+    def export_workspace_zip(self):
+        """[파일] ▸ 내보내기 ▸ 작업공간을 zip으로 묶기. 원고 자체만(산출물·숨김 제외)을 담고,
+        저장 위치는 항상 묻는다(기본은 작업공간의 부모 폴더 — 작업공간 안에 남기고 싶으면 직접 고른다)."""
+        if not self.workspace:
+            QMessageBox.information(self, "내보내기", "먼저 작업공간을 열어 주세요.")
+            return
+        if not self.confirm_discard_all("내보내기"):
+            return
+        dlg = ZipExportDialog(self, self.workspace)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        plan = dlg.plan
+        root = self.workspace.root
+        default = str(root.parent / f"{root.name}_{time.strftime('%Y%m%d')}.zip")
+        chosen, _ = QFileDialog.getSaveFileName(self, "작업공간 zip 저장", default, "zip (*.zip)")
+        if not chosen:
+            return
+        dest = Path(chosen)
+        if dest.suffix.lower() != ".zip":
+            dest = dest.with_name(dest.name + ".zip")
+        try:
+            dest_r = dest.resolve()
+            files = [(p, rel) for p, rel in plan["files"] if p.resolve() != dest_r]   # 자기 자신은 담지 않는다
+            written, failed = write_workspace_zip(dest, root.name, files)
+        except OSError as e:
+            QMessageBox.warning(self, "내보내기", f"zip 을 쓰지 못했습니다: {e}")
+            return
+        size = dest.stat().st_size / 1048576
+        msg = _T(f"{written}개 파일을 묶었습니다 ({size:.1f} MB):\n{dest}")
+        if failed:
+            msg += _T(f"\n\n읽지 못해 빠진 파일 {len(failed)}개:\n") + "\n".join(failed[:10])
+        if plan["outside"]:
+            msg += _T(f"\n\n⚠ 작업공간 밖을 가리키는 참조 {len(plan['outside'])}개는 담기지 않았습니다.")
+        self.statusBar().showMessage(_T(f"{dest.name} — {written}개 파일"), 6000)
+        box = QMessageBox(QMessageBox.Information, _T("내보내기"), msg, parent=self)
+        open_btn = box.addButton(_T("폴더 열기"), QMessageBox.ActionRole)
+        box.addButton(QMessageBox.Ok)
+        box.exec()
+        if box.clickedButton() is open_btn:
+            QDesktopServices.openUrl(QUrl.fromLocalFile(str(dest.parent)))
 
     def export_as_one_file(self):
         """[파일] ▸ 내보내기 ▸ 한 개 파일로 내보내기.
@@ -27207,6 +27515,41 @@ _EN = {
     '고칠 항목을 찾지 못했습니다(다른 곳에서 바뀌었을 수 있습니다).': 'The entry to edit was not found (it may have been changed elsewhere).',
     '사용자 한자 사전은 hanja_core.py 0.4.0 이상이 필요합니다 — ndhmdWriter.py 와 같은 폴더에 두세요.': 'The user hanja dictionary needs hanja_core.py 0.4.0 or later — put it in the same folder as ndhmdWriter.py.',
     'Typst 산출물 지우기…': 'Delete Typst products…',
+    '\n\n읽지 못해 빠진 파일 {}개:\n': '\n\nFiles skipped because they could not be read ({0}):\n',
+    '\n\n⚠ 작업공간 밖을 가리키는 참조 {}개는 담기지 않았습니다.': '\n\n⚠ {0} reference(s) pointing outside the workspace were not included.',
+    '{} — 포함 {}개 ({} MB), 제외 {}개.': '{0} — {1} included ({2} MB), {3} excluded.',
+    '{} — 포함 {}개 ({} MB), 제외 {}개.\n⚠ 작업공간 밖을 가리키는 참조 {}개 — zip 을 풀면 닿지 않습니다.': '{0} — {1} included ({2} MB), {3} excluded.\n⚠ {4} reference(s) point outside the workspace — they will not resolve after unzipping.',
+    '  [{}] {}개': '  [{0}] {1}',
+    '      … 외 {}개': '      … and {0} more',
+    '  … 외 {}개': '  … and {0} more',
+    '숨김 파일': 'hidden file',
+    '임시·시스템 파일': 'temporary/system file',
+    'zip 파일': 'zip file',
+    '컴파일 부산물': 'compile by-product',
+    '컴파일 참고(산출물)': 'compile note (product)',
+    'Typst 기본 함수(변환할 때마다 새로 씀)': 'Typst base functions (rewritten on every conversion)',
+    '원고에서 만든 결과': 'made from a manuscript',
+    '알 수 없는 종류(최상위)': 'unknown kind (top level)',
+    '숨김 폴더': 'hidden folder',
+    '시스템 폴더': 'system folder',
+    '산출물·캐시 폴더': 'product/cache folder',
+    'Writer 메모·태그·시놉시스(선택)': 'Writer notes/tags/synopses (optional)',
+    '자료 창고(선택)': 'asset store (optional)',
+    '{}개 파일을 묶었습니다 ({} MB):\n{}': 'Zipped {0} files ({1} MB):\n{2}',
+    '{}개 파일을 묶었습니다 ({} MB):\n{}\n\n⚠ 작업공간 밖을 가리키는 참조 {}개는 담기지 않았습니다.': 'Zipped {0} files ({1} MB):\n{2}\n\n⚠ {3} reference(s) pointing outside the workspace were not included.',
+    '{} — {}개 파일': '{0} — {1} files',
+    '작업공간을 zip으로 묶기…': 'Zip the workspace…',
+    '작업공간을 zip으로 묶기': 'Zip the workspace',
+    'Writer 메모·태그·시놉시스·약어 슬롯(.ndhmd) 포함': 'Include Writer notes, tags, synopses and abbreviation slots (.ndhmd)',
+    '작업공간의 점 폴더 .ndhmd 안에 저장된 것들입니다. 백업이나 다른 컴퓨터로 옮길 때 켜세요.': 'These live in the workspace dot-folder .ndhmd. Turn on for backups or moving to another computer.',
+    '자료 창고(_assets) 포함': 'Include the asset store (_assets)',
+    '저장 위치 고르기…': 'Choose where to save…',
+    '작업공간 zip 저장': 'Save workspace zip',
+    'zip 을 쓰지 못했습니다: {}': 'Could not write the zip: {0}',
+    '폴더 열기': 'Open folder',
+    '⚠ 작업공간 밖을 가리키는 참조 (zip 에는 담기지 않습니다)': '⚠ References pointing outside the workspace (not included in the zip)',
+    '제외한 것': 'Excluded',
+    '포함한 것': 'Included',
     '문헌 목록(thebibliography) 뽑기…': 'Extract thebibliography…',
     '문헌 목록': 'Bibliography',
     '문헌 목록 — {}': 'Bibliography — {0}',
