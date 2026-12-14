@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.17.0"
+__version__ = "0.17.1"
 
 from contextlib import contextmanager
 
@@ -17089,12 +17089,193 @@ def merge_child_text(child_text: str):
     return body.strip("\n"), dropped
 
 
+def _frontmatter_end_line(lines: list) -> int:
+    """프론트매터가 차지하는 줄 수(= 본문이 시작하는 줄 번호). 없으면 0."""
+    if lines and lines[0].strip() == "---":
+        for k in range(1, len(lines)):
+            if lines[k].strip() == "---":
+                return k + 1
+    return 0
+
+
+def _open_structure_before(lines: list, i0: int, idx: int):
+    """줄 idx 가 시작되는 자리가 열린 코드 펜스·환경·틀·수식·주석 안이면 그 이름을, 아니면 None.
+    `_scan_headings` 와 같은 규칙으로 i0 부터 idx 직전까지 훑는다."""
+    fence = None
+    env = frame = 0
+    math = comment = False
+    for k in range(i0, min(idx, len(lines))):
+        line = lines[k]
+        if comment:
+            if "-->" in line:
+                comment = False
+            continue
+        if fence:
+            m = re.match(r"^ {0,3}(`{3,}|~{3,})[ \t]*$", line)
+            if m and m.group(1)[0] == fence[0] and len(m.group(1)) >= fence[1]:
+                fence = None
+            continue
+        m = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if m:
+            fence = (m.group(1)[0], len(m.group(1)))
+            continue
+        if math:
+            if "$$" in line:
+                math = False
+            continue
+        if line.count("$$") % 2 == 1:
+            math = True
+            continue
+        if "<!--" in line and "-->" not in line.split("<!--", 1)[1]:
+            comment = True
+            continue
+        if ENV_OPEN_RE.match(line):
+            env += 1
+            continue
+        if ENV_CLOSE_RE.match(line):
+            env = max(0, env - 1)
+            continue
+        if FRAME_OPEN_RE.match(line):
+            frame += 1
+            continue
+        if FRAME_CLOSE_RE.match(line):
+            frame = max(0, frame - 1)
+            continue
+    if fence:
+        return "코드 펜스"
+    if math:
+        return "$$ 수식"
+    if comment:
+        return "주석"
+    if env:
+        return "::: 환경"
+    if frame:
+        return "==== 틀"
+    return None
+
+
+def plan_cursor_split(text: str, idx: int):
+    """커서가 있는 줄(0부터) idx 에서 문서를 둘로 가른다: idx 줄부터 끝(끝의 TAGS 주석 앞)까지가 새 파일로 간다.
+    (계획, 오류 글) 을 돌려준다. 계획은 apply_chapter_split 이 받는 모양이다
+    ({"lines", "sections":[{"start","end","title","includes"}]}).
+    첫 줄·프론트매터 안·열린 펜스/환경/수식/주석 안·끝의 TAGS 주석 자리에서는 자를 수 없다."""
+    lines, _heads, tail = _scan_headings(text)
+    if idx <= 0:
+        return None, "첫 줄에서는 자를 수 없습니다 — 문서 전체가 옮겨집니다."
+    i0 = _frontmatter_end_line(lines)
+    if idx < i0:
+        return None, "프론트매터 안에서는 자를 수 없습니다."
+    if idx >= tail or not any(ln.strip() for ln in lines[idx:tail]):
+        return None, "옮길 내용이 없습니다(커서가 끝의 빈 줄이나 태그 주석 자리에 있습니다)."
+    open_in = _open_structure_before(lines, i0, idx)
+    if open_in:
+        return None, f"{_T(open_in)} 안에서는 자를 수 없습니다 — 그 앞이나 뒤로 커서를 옮겨 주세요."
+    mlines = mask_md_comments(text, True).split("\n")
+    if len(mlines) != len(lines):
+        mlines = lines
+    incs = [m.group(1).strip() for ln in mlines[idx:tail] if (m := INCLUDE_LINE_RE.match(ln))]
+    first = next((ln.strip() for ln in lines[idx:tail] if ln.strip()), "")
+    return {"lines": lines, "sections": [{"start": idx, "end": tail, "title": first, "includes": incs}]}, ""
+
+
+def insert_include_after(text: str, is_target, new_name: str):
+    """text 안에서 is_target(이름) 이 참인 {{포함}} 줄 바로 뒤에 {{new_name}} 줄을 넣는다(주석·펜스 안은 건너뜀).
+    다른 줄은 건드리지 않는다. 그런 줄이 없으면 None."""
+    lines = text.split("\n")
+    masked = mask_md_comments(text, True).split("\n")
+    if len(masked) != len(lines):
+        masked = lines
+    for i, ml in enumerate(masked):
+        m = INCLUDE_LINE_RE.match(ml)
+        if m and is_target(m.group(1).strip()):
+            add = ["", "{{" + new_name + "}}"]
+            if i + 1 < len(lines) and lines[i + 1].strip():
+                add.append("")          # 바로 뒤가 다른 글이면 한 문단으로 붙지 않게
+            lines[i + 1:i + 1] = add
+            return "\n".join(lines)
+    return None
+
+
+class CursorSplitDialog(QDialog):
+    """커서 위치에서 새 하위 파일로 — 새 파일의 이름과(2단계 이상이면) 자리를 정한다."""
+
+    def __init__(self, window: "MainWindow", doc: Path, depth: int, line_no: int, n_lines: int,
+                 preview: str, default_name: str, blocked: dict):
+        super().__init__(window)
+        self._doc = doc
+        self._depth = depth
+        self._blocked = blocked
+        self.setWindowTitle("커서 위치에서 새 하위 파일로")
+        self.resize(560, 420)
+        box = QVBoxLayout(self)
+        box.addWidget(QLabel(f"{doc.name} 의 {line_no}번째 줄부터 끝까지 {n_lines}줄을 새 파일로 옮깁니다."))
+        self.rb_sibling = QRadioButton("같은 단계의 다음 파일로 — 부모의 {{포함}} 에서 이 파일 바로 뒤에 둠 (기본)")
+        self.rb_child = QRadioButton("이 파일의 하위 파일로 — 잘라낸 자리에 {{포함}} 을 둠")
+        if depth == 0:
+            self.rb_child.setChecked(True)
+            self.rb_sibling.hide()
+            self.rb_child.setText("이 문서의 하위 파일(장)로 — 잘라낸 자리에 {{포함}} 을 둠")
+            box.addWidget(self.rb_child)
+        else:
+            self.rb_sibling.setChecked(True)
+            box.addWidget(self.rb_sibling)
+            if depth == 1:
+                box.addWidget(self.rb_child)
+            else:
+                self.rb_child.hide()
+        form = QFormLayout()
+        self.name_edit = QLineEdit(default_name)
+        form.addRow("새 파일 이름:", self.name_edit)
+        box.addLayout(form)
+        self.info = QLabel()
+        self.info.setWordWrap(True)
+        box.addWidget(self.info)
+        self.view = QPlainTextEdit()
+        self.view.setReadOnly(True)
+        self.view.setPlainText(preview)
+        box.addWidget(self.view, 1)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+        box.addWidget(self.buttons)
+        for w_ in (self.rb_sibling, self.rb_child):
+            w_.toggled.connect(self._refresh)
+        self.name_edit.textChanged.connect(self._refresh)
+        self._refresh()
+
+    def mode(self) -> str:
+        return "child" if self.rb_child.isChecked() else "sibling"
+
+    def name(self) -> str:
+        n = self.name_edit.text().strip()
+        if n and Path(n).suffix.lower() not in Workspace.SUFFIXES:
+            n += self._doc.suffix or ".md"
+        return n
+
+    def _refresh(self, *_):
+        n = self.name()
+        stem_ok = bool(n) and not re.search(r'[\\/:*?"<>|{}]', n) and not n.startswith(".")
+        why = self._blocked.get(self.mode())
+        if why:
+            msg, ok = why, False
+        elif not stem_ok:
+            msg, ok = "파일 이름이 비었거나 쓸 수 없는 글자가 있습니다.", False
+        elif (self._doc.parent / n).exists():
+            msg, ok = f"{n} 이(가) 이미 있습니다.", False
+        else:
+            ok = True
+            msg = (f"{n} 을(를) 만들고, 잘라낸 자리에 {{{{{n}}}}} 을 둡니다." if self.mode() == "child"
+                   else f"{n} 을(를) 만들고, 부모의 {{{{포함}}}} 에서 {self._doc.name} 바로 뒤에 {{{{{n}}}}} 을 둡니다.")
+        self.info.setText(msg)
+        self.buttons.button(QDialogButtonBox.Ok).setEnabled(ok)
+
+
 class SplitChaptersDialog(QDialog):
     """장별로 자르기 — 기준(제목 `#` / 정규식)과 접두어를 받고, 어떤 파일이 어떻게 만들어질지 미리 보여 준다."""
 
     MAX_SECTIONS = 1000
 
-    def __init__(self, window: "MainWindow", doc: Path, text: str, default_prefix: str):
+    def __init__(self, window: "MainWindow", doc: Path, text: str, default_prefix: str, mode: str | None = None):
         super().__init__(window)
         self._doc = doc
         self._text = text
@@ -17111,7 +17292,7 @@ class SplitChaptersDialog(QDialog):
                 self._head_note = f"(가장 높은 수준의 제목이 하나뿐이라 한 단계 아래 {'#' * nxt} 로 자릅니다)"
         self.by_heading = QRadioButton("제목(#)마다")
         self.by_regex = QRadioButton("정규식에 일치하는 줄마다")
-        (self.by_heading if self._head_plan is not None else self.by_regex).setChecked(True)
+        (self.by_regex if mode == "regex" or self._head_plan is None else self.by_heading).setChecked(True)
         if self._head_plan is None:
             self.by_heading.setEnabled(False)
         self.regex_edit = QLineEdit()
@@ -17149,6 +17330,8 @@ class SplitChaptersDialog(QDialog):
         box.addWidget(self.preview, 1)
         box.addWidget(self.buttons)
         self._refresh()
+        if self.by_regex.isChecked():
+            self.regex_edit.setFocus()
 
     def plan(self):
         return self._plan
@@ -19879,7 +20062,11 @@ class MainWindow(QMainWindow):
         act(m, "이 파일 다시 읽기(&R)", "F5", self.reload_current_file)
         act(m, "서랍 다시 읽기", "Ctrl+Shift+R", self.refresh_drawer)
         m.addSeparator()
-        act(m, "장별로 자르기(&C)…", None, self.split_into_chapters)
+        split_menu = m.addMenu("장별로 자르기(&C)")
+        act(split_menu, "제목(#) 기준으로 자르기…", None, lambda: self.split_into_chapters("heading"))
+        act(split_menu, "정규식 기준으로 자르기…", None, lambda: self.split_into_chapters("regex"))
+        split_menu.addSeparator()
+        act(split_menu, "커서 위치에서 새 하위 파일로…", None, self.split_at_cursor)
         act(m, "하위 파일 합치기(&M)…", None, self.merge_subfiles)
         m.addSeparator()
         export_menu = m.addMenu("내보내기")
@@ -22901,8 +23088,9 @@ class MainWindow(QMainWindow):
             depth += 1
         return depth
 
-    def split_into_chapters(self):
-        """현재 문서를 최상위 제목마다 잘라 하위 파일로 만들고 {{포함}} 줄로 바꾼다(한 단계만)."""
+    def split_into_chapters(self, mode: str | None = None):
+        """현재 문서를 최상위 제목마다 잘라 하위 파일로 만들고 {{포함}} 줄로 바꾼다(한 단계만).
+        mode: "heading"(제목 #) / "regex"(정규식) 로 시작 기준을 미리 고른다. 창에서 바꿀 수 있다."""
         if self._path is None or not self.workspace:
             QMessageBox.information(self, "장별로 자르기", "먼저 원고를 열어 주세요.")
             return
@@ -22924,7 +23112,7 @@ class MainWindow(QMainWindow):
         except (OSError, UnicodeDecodeError) as e:
             QMessageBox.warning(self, "장별로 자르기", f"읽지 못했습니다: {e}")
             return
-        dlg = SplitChaptersDialog(self, doc, text, doc.stem)
+        dlg = SplitChaptersDialog(self, doc, text, doc.stem, mode if mode in ("heading", "regex") else None)
         if dlg.exec() != QDialog.Accepted or dlg.plan() is None:
             return
         plan = dlg.plan()
@@ -22967,6 +23155,133 @@ class MainWindow(QMainWindow):
         self.refresh_toc()
         self.statusBar().showMessage(
             f"{doc.name} 을(를) {len(written)}개 하위 파일로 잘랐습니다 ({names[0]} … {names[-1]}).", 8000)
+
+    def split_at_cursor(self):
+        """커서가 있는 줄부터 끝까지를 새 파일로 잘라 낸다.
+        책 루트(1단계)에서는 새 파일이 그 하위(장)가 되어 잘라낸 자리에 {{포함}} 이 놓인다.
+        장·하위 파일에서는 기본으로 **같은 단계의 다음 파일**이 된다 — 부모의 {{포함}} 에서 이 파일 바로 뒤에
+        들어가므로 책의 순서가 그대로다(장 파일은 원하면 자기 하위로도 자를 수 있다)."""
+        T = "커서 위치에서 새 하위 파일로"
+        if self._path is None or not self.workspace:
+            QMessageBox.information(self, T, "먼저 원고를 열어 주세요.")
+            return
+        doc = self._path
+        node = self.index.by_path.get(doc)
+        if node is None:
+            QMessageBox.information(self, T, "작업공간 최상위의 원고만 자를 수 있습니다.")
+            return
+        if not self.confirm_discard_all("자르기"):
+            return
+        if self._dirty:
+            QMessageBox.information(self, T, "저장하지 않은 편집이 있어 자를 수 없습니다. 저장한 뒤 다시 시도해 주세요.")
+            return
+        try:
+            text = read_manuscript(doc)
+        except (OSError, UnicodeDecodeError) as e:
+            QMessageBox.warning(self, T, f"읽지 못했습니다: {e}")
+            return
+        if len(text.split("\n")) != self.editor.document().blockCount():
+            QMessageBox.information(self, T, "편집창과 파일의 줄 수가 달라 위치를 알 수 없습니다. 파일을 다시 연 뒤 시도해 주세요.")
+            return
+        idx = self.editor.textCursor().blockNumber()
+        plan, err = plan_cursor_split(text, idx)
+        if plan is None:
+            QMessageBox.information(self, T, err)
+            return
+        sec = plan["sections"][0]
+        depth = self._doc_depth(doc)
+        parent = self.index.by_path.get(node.parent) if node.parent is not None else None
+        blocked = {}
+        if depth >= 1:
+            ptext = None
+            try:
+                ptext = read_manuscript(parent.path) if parent is not None else None
+            except (OSError, UnicodeDecodeError):
+                pass
+            doc_r = doc.resolve()
+            if ptext is None or insert_include_after(
+                    ptext, lambda n: (parent.path.parent / n).resolve() == doc_r, "x.md") is None:
+                blocked["sibling"] = f"부모 파일에서 {doc.name} 을(를) 가리키는 {{{{포함}}}} 줄을 찾지 못했습니다."
+        if depth >= 2:
+            blocked["child"] = "포함은 2단계까지만 지원됩니다."
+        elif sec["includes"]:
+            for name in sec["includes"]:
+                child = self.index.by_path.get((doc.parent / name).resolve())
+                if depth >= 1 or (child is not None and child.children):
+                    blocked["child"] = (f"잘려 나가는 구간에 {{{{{name}}}}} 이(가) 들어 있어 하위로 자르면 포함이 3단계가 됩니다. "
+                                        f"같은 단계로 자르거나 그 줄을 앞쪽으로 옮겨 주세요.")
+                    break
+        base, n = doc.stem, 1
+        while (doc.parent / f"{base}-{n}{doc.suffix}").exists():
+            n += 1
+        preview_lines = [ln for ln in plan["lines"][sec["start"]:sec["end"]]]
+        preview = "\n".join(preview_lines[:12]) + (f"\n… (외 {len(preview_lines) - 12}줄)" if len(preview_lines) > 12 else "")
+        dlg = CursorSplitDialog(self, doc, depth, sec["start"] + 1, sec["end"] - sec["start"], preview,
+                                f"{base}-{n}{doc.suffix}", blocked)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        mode, name = dlg.mode(), dlg.name()
+        new_path = doc.parent / name
+        bodies, new_text = apply_chapter_split(plan, [name])
+        originals = {doc: text}
+        edits = {}
+        if mode == "child":
+            edits[doc] = new_text
+        else:
+            # 같은 단계 — 이 파일에는 앞부분만 남기고, 부모의 {{포함}} 에서 이 파일 바로 뒤에 새 파일을 둔다.
+            keep = "\n".join(plan["lines"][:sec["start"]]).rstrip("\n") + "\n"
+            doc_r = doc.resolve()
+            try:
+                ptext = read_manuscript(parent.path)
+            except (OSError, UnicodeDecodeError) as e:
+                QMessageBox.warning(self, T, f"{parent.path.name} 을(를) 읽지 못했습니다: {e}")
+                return
+            new_ptext = insert_include_after(ptext, lambda n_: (parent.path.parent / n_).resolve() == doc_r, name)
+            if new_ptext is None:
+                QMessageBox.warning(self, T, f"{parent.path.name} 에서 {doc.name} 을(를) 가리키는 포함 줄을 찾지 못했습니다.")
+                return
+            if not new_ptext.endswith("\n"):
+                new_ptext += "\n"
+            originals[parent.path] = ptext
+            edits[doc] = keep
+            edits[parent.path] = new_ptext
+        written = []
+        try:
+            if new_path.exists():
+                raise OSError(f"{name} 이(가) 이미 있습니다.")
+            new_path.write_text(bodies[0], encoding="utf-8")
+            written.append(new_path)
+            for path_, body in edits.items():
+                path_.write_text(body, encoding="utf-8")
+        except OSError as e:
+            for pth in written:
+                try:
+                    pth.unlink()
+                except OSError:
+                    pass
+            for path_, body in originals.items():
+                try:
+                    path_.write_text(body, encoding="utf-8")
+                except OSError:
+                    pass
+            QMessageBox.warning(self, "자르기 실패", f"{e}\n만든 파일은 되돌렸습니다.")
+            return
+        set_frontmatter_key(new_path, "ndhmain", self._book_root_name(doc))
+        self.load(doc)
+        if mode == "child":
+            hit = next((i for i, ln in enumerate(new_text.split("\n")) if ln.strip() == "{{" + name + "}}"), None)
+            if hit is not None:
+                blk = self.editor.document().findBlockByNumber(hit)
+                if blk.isValid():
+                    cur = self.editor.textCursor()
+                    cur.setPosition(blk.position())
+                    self.editor.setTextCursor(cur)
+                    self.editor.centerCursor()
+        self.refresh_drawer()
+        self.refresh_labels()
+        self.refresh_toc()
+        where = "하위 파일로" if mode == "child" else "다음 파일로"
+        self.statusBar().showMessage(f"{sec['end'] - sec['start']}줄을 {name} 에 {_T(where)} 옮겼습니다.", 8000)
 
     def merge_subfiles(self):
         """현재 문서의 {{포함}} 줄(직접 포함한 1단계 하위 파일만)을 그 파일의 내용으로 바꾸고 하위 파일은 지운다."""
@@ -27515,6 +27830,35 @@ _EN = {
     '고칠 항목을 찾지 못했습니다(다른 곳에서 바뀌었을 수 있습니다).': 'The entry to edit was not found (it may have been changed elsewhere).',
     '사용자 한자 사전은 hanja_core.py 0.4.0 이상이 필요합니다 — ndhmdWriter.py 와 같은 폴더에 두세요.': 'The user hanja dictionary needs hanja_core.py 0.4.0 or later — put it in the same folder as ndhmdWriter.py.',
     'Typst 산출물 지우기…': 'Delete Typst products…',
+    '제목(#) 기준으로 자르기…': 'Split by heading (#)…',
+    '정규식 기준으로 자르기…': 'Split by regular expression…',
+    '커서 위치에서 새 하위 파일로…': 'New sub-file from the cursor…',
+    '커서 위치에서 새 하위 파일로': 'New sub-file from the cursor',
+    '{} 의 {}번째 줄부터 끝까지 {}줄을 새 파일로 옮깁니다.': 'Moves {2} lines of {0}, from line {1} to the end, into a new file.',
+    '같은 단계의 다음 파일로 — 부모의 {{포함}} 에서 이 파일 바로 뒤에 둠 (기본)': "Next file at the same level — placed right after this file in the parent's {{{{include}}}} lines (default)",
+    '이 파일의 하위 파일로 — 잘라낸 자리에 {{포함}} 을 둠': 'Sub-file of this file — an {{{{include}}}} line is left where the text was cut',
+    '이 문서의 하위 파일(장)로 — 잘라낸 자리에 {{포함}} 을 둠': 'Sub-file (chapter) of this document — an {{{{include}}}} line is left where the text was cut',
+    '새 파일 이름:': 'New file name:',
+    '파일 이름이 비었거나 쓸 수 없는 글자가 있습니다.': 'The file name is empty or contains characters that cannot be used.',
+    '{} 을(를) 만들고, 잘라낸 자리에 {{{}}} 을 둡니다.': 'Creates {0} and leaves {{{{{0}}}}} where the text was cut.',
+    '{} 을(를) 만들고, 부모의 {{포함}} 에서 {} 바로 뒤에 {{{}}} 을 둡니다.': "Creates {0} and puts {{{2}}} right after {1} in the parent's {{{{include}}}} lines.",
+    '첫 줄에서는 자를 수 없습니다 — 문서 전체가 옮겨집니다.': 'Cannot split at the first line — the whole document would move.',
+    '프론트매터 안에서는 자를 수 없습니다.': 'Cannot split inside the front matter.',
+    '옮길 내용이 없습니다(커서가 끝의 빈 줄이나 태그 주석 자리에 있습니다).': 'Nothing to move (the cursor is on trailing blank lines or the tag comment).',
+    '{} 안에서는 자를 수 없습니다 — 그 앞이나 뒤로 커서를 옮겨 주세요.': 'Cannot split inside {0} — move the cursor before or after it.',
+    '코드 펜스': 'code fence',
+    '$$ 수식': '$$ math',
+    '주석': 'comment',
+    '::: 환경': '::: environment',
+    '==== 틀': '==== frame',
+    '저장하지 않은 편집이 있어 자를 수 없습니다. 저장한 뒤 다시 시도해 주세요.': 'There are unsaved edits, so it cannot be split. Save and try again.',
+    '편집창과 파일의 줄 수가 달라 위치를 알 수 없습니다. 파일을 다시 연 뒤 시도해 주세요.': 'The editor and the file differ in line count, so the position is unknown. Reopen the file and try again.',
+    '부모 파일에서 {} 을(를) 가리키는 {{포함}} 줄을 찾지 못했습니다.': 'Could not find the {{{{include}}}} line pointing to {0} in the parent file.',
+    '잘려 나가는 구간에 {{{}}} 이(가) 들어 있어 하위로 자르면 포함이 3단계가 됩니다. 같은 단계로 자르거나 그 줄을 앞쪽으로 옮겨 주세요.': 'The part to be cut contains {{{0}}}, so cutting it as a sub-file would make includes three levels deep. Cut at the same level, or move that line earlier.',
+    '자르기 실패': 'Split failed',
+    '{}줄을 {} 에 {} 옮겼습니다.': 'Moved {0} lines to {1} ({2}).',
+    '하위 파일로': 'as a sub-file',
+    '다음 파일로': 'as the next file',
     '\n\n읽지 못해 빠진 파일 {}개:\n': '\n\nFiles skipped because they could not be read ({0}):\n',
     '\n\n⚠ 작업공간 밖을 가리키는 참조 {}개는 담기지 않았습니다.': '\n\n⚠ {0} reference(s) pointing outside the workspace were not included.',
     '{} — 포함 {}개 ({} MB), 제외 {}개.': '{0} — {1} included ({2} MB), {3} excluded.',
