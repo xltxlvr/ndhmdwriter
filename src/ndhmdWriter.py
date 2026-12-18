@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.17.1"
+__version__ = "0.18.0"
 
 from contextlib import contextmanager
 
@@ -1705,6 +1705,7 @@ class Editor(QPlainTextEdit):
         self.blockCountChanged.connect(self._update_gutter_width)
         self.updateRequest.connect(self._on_update_request)
         self.cursorPositionChanged.connect(self._highlight_current_line)
+        self.cursorPositionChanged.connect(self._tw_on_cursor)
         self.cursorPositionChanged.connect(self._nudge_cursor_out)
         self.cursorPositionChanged.connect(self._unfold_if_cursor_hidden)
         self.textChanged.connect(self._schedule_fence_check)
@@ -1720,6 +1721,15 @@ class Editor(QPlainTextEdit):
         #: fullscreen_column 자수에 맞춰 여백을 계산한다.
         self._is_fullscreen = False
         self.fullscreen_column = 120
+
+        #: 집중해서 글쓰기 모드. 본문 폭을 한글 음절 폭 focus_column 개로
+        #: 고정하고(여백 상한 없음), 줄 번호 칸을 접고, 글을 쓰는 줄이
+        #: 창 높이의 TYPEWRITER_POS 쯤에 머물게 한다(타자기 스크롤).
+        self._focus = False
+        self.focus_column = 40
+        #: 키 입력·IME 가 커서를 움직였다는 표지 — 마우스 클릭이나
+        #: 스크롤로 커서가 옮겨 갈 때는 화면을 끌어당기지 않기 위해서다.
+        self._tw_key = False
 
         #: 프론트매터 접기 상태. 여는 `---` 줄만 남기고 나머지를 숨긴다.
         #: 텍스트를 문서에서 빼는 게 아니라 "그리지 않는" 것이므로 블록
@@ -1875,7 +1885,7 @@ class Editor(QPlainTextEdit):
 
     @Slot()
     def _update_gutter_width(self):
-        w = int(self.gutter_width())
+        w = 0 if self._focus else int(self.gutter_width())
         self.setViewportMargins(w, 0, 0, 0)
         self._relayout_text_column()
 
@@ -1893,7 +1903,12 @@ class Editor(QPlainTextEdit):
         fm = QFontMetricsF(self.font())
         ch = fm.horizontalAdvance("0")
         avail = self.viewport().width()
-        if self._is_fullscreen:
+        if self._focus:
+            # 한글 음절 한 글자의 폭을 단위로 쓴다 — 한글 원고에서 "한 줄에
+            # 몇 자"가 곧 눈에 보이는 폭이기 때문이다.
+            target = fm.horizontalAdvance("\uAC00") * self.focus_column
+            margin = max(self.MIN_MARGIN, (avail - target) / 2)
+        elif self._is_fullscreen:
             target = ch * self.fullscreen_column
             margin = max(self.MIN_MARGIN, (avail - target) / 2)
         else:
@@ -1903,6 +1918,116 @@ class Editor(QPlainTextEdit):
         if abs(self.document().documentMargin() - margin) > 0.5:
             with self._suppress_dirty():
                 self.document().setDocumentMargin(margin)
+
+    TYPEWRITER_POS = 0.6      # 글 쓰는 줄이 머무는 높이(창 높이의 비율)
+
+    def set_focus_mode(self, on: bool):
+        """집중해서 글쓰기 — 폭 고정·줄 번호 접기·타자기 스크롤."""
+        on = bool(on)
+        if on == self._focus:
+            return
+        self._focus = on
+        self._gutter.setVisible(not on)
+        # 문서 끝에서도 글 쓰는 줄이 3/5 높이에 머물 수 있게, 끝 너머로
+        # 절반쯤 더 스크롤되도록 허용한다.
+        self.setCenterOnScroll(on)
+        self._update_gutter_width()
+        if on:
+            self._tw_key = True
+            self._tw_on_cursor()
+
+    def set_focus_column(self, n: int):
+        self.focus_column = max(20, min(120, int(n)))
+        if self._focus:
+            self._relayout_text_column()
+
+    def _tw_on_cursor(self):
+        if self._focus and self._tw_key:
+            self._tw_key = False
+            QTimer.singleShot(0, self._typewriter_scroll)
+
+    def _typewriter_scroll(self):
+        """커서 줄을 창 높이의 TYPEWRITER_POS 에 맞춘다. 세로 스크롤바의
+        한 칸은 (줄바꿈된) 화면 줄 하나이므로 줄 수로 환산해서 옮기고,
+        줄 높이가 고르지 않을 때를 위해 한두 칸씩 다시 맞춘다."""
+        if not self._focus:
+            return
+        sb = self.verticalScrollBar()
+        goal = self.viewport().height() * self.TYPEWRITER_POS
+        for i in range(6):
+            r = self.cursorRect()
+            lh = max(1, r.height())
+            delta = (r.top() + r.height() / 2.0) - goal
+            if abs(delta) <= lh * 0.5:
+                break
+            steps = int(round(delta / lh)) if i == 0 else (1 if delta > 0 else -1)
+            if steps == 0:
+                break
+            before = sb.value()
+            sb.setValue(before + steps)
+            if sb.value() == before:
+                break
+
+    # -- 줄 지우기 (vi 의 dd / D 에 해당) --------------------------------------
+
+    def delete_lines(self) -> bool:
+        """커서가 놓인 줄(문단)을 줄바꿈까지 지운다. 여러 줄을 선택해
+        두었으면 걸친 줄 모두를 지운다. 클립보드는 건드리지 않고, 실행
+        취소는 한 번에 돌아간다. 마지막 줄이면 앞의 줄바꿈을 같이 지워
+        빈 줄이 남지 않게 한다."""
+        doc = self.document()
+        cur = self.textCursor()
+        a, b = cur.selectionStart(), cur.selectionEnd()
+        first = doc.findBlock(a)
+        last = doc.findBlock(b)
+        if b > a and last.position() == b and last.blockNumber() > first.blockNumber():
+            last = last.previous()          # 다음 줄 맨 앞에서 끝난 선택은 그 줄을 포함하지 않는다
+        start = first.position()
+        end = last.position() + last.length()      # 줄바꿈 포함
+        if end > doc.characterCount() - 1:
+            end = doc.characterCount() - 1
+            if start > 0:
+                start -= 1                       # 마지막 줄 — 앞 줄바꿈을 지운다
+        if end <= start:
+            return False
+        c = QTextCursor(doc)
+        c.beginEditBlock()
+        c.setPosition(start)
+        c.setPosition(end, QTextCursor.KeepAnchor)
+        c.removeSelectedText()
+        c.endEditBlock()
+        # 지운 자리의 줄 첫머리로 커서를 둔다.
+        c2 = QTextCursor(doc.findBlock(min(start, doc.characterCount() - 1)))
+        self._tw_key = True
+        QTimer.singleShot(0, self._tw_clear)
+        self.setTextCursor(c2)
+        return True
+
+    def delete_to_line_end(self) -> bool:
+        """커서에서 그 줄(문단) 끝까지 지운다. 이미 줄 끝이면 줄바꿈을
+        지워 다음 줄을 끌어올린다(Emacs 의 Ctrl+K 처럼). 클립보드는
+        건드리지 않는다."""
+        doc = self.document()
+        cur = self.textCursor()
+        pos = cur.position()
+        block = doc.findBlock(pos)
+        line_end = block.position() + block.length() - 1
+        if pos < line_end:
+            end = line_end
+        elif block.next().isValid():
+            end = line_end + 1
+        else:
+            return False
+        c = QTextCursor(doc)
+        c.beginEditBlock()
+        c.setPosition(pos)
+        c.setPosition(end, QTextCursor.KeepAnchor)
+        c.removeSelectedText()
+        c.endEditBlock()
+        self._tw_key = True
+        QTimer.singleShot(0, self._tw_clear)
+        self.setTextCursor(c)
+        return True
 
     def set_fullscreen(self, on: bool):
         if on != self._is_fullscreen:
@@ -2603,6 +2728,8 @@ class Editor(QPlainTextEdit):
         super().mouseMoveEvent(event)
 
     def keyPressEvent(self, event):
+        self._tw_key = True
+        QTimer.singleShot(0, self._tw_clear)
         if event.key() in (Qt.Key_Return, Qt.Key_Enter):
             if event.modifiers() == Qt.NoModifier:
                 if self._continue_list():
@@ -2682,7 +2809,12 @@ class Editor(QPlainTextEdit):
     # 없어진다. super().inputMethodEvent() 는 일부러 안 부른다 — 그걸
     # 부르면 Qt 가 자기 preedit 표시를 또 그리려 해서 이중으로 겹친다.
 
+    def _tw_clear(self):
+        self._tw_key = False
+
     def inputMethodEvent(self, event):
+        self._tw_key = True
+        QTimer.singleShot(0, self._tw_clear)
         cursor = self.textCursor()
         if self._preedit_length > 0:
             cursor.movePosition(QTextCursor.Left, QTextCursor.KeepAnchor,
@@ -6679,6 +6811,10 @@ class Prefs:
     def fullscreen_column(self) -> int:
         return self.s.value("prefs/fullscreen_column", 120, type=int)
 
+    def focus_column(self) -> int:
+        """집중해서 글쓰기 모드의 본문 폭 — 한글 음절 폭 기준 글자 수."""
+        return self.s.value("prefs/focus_column", 40, type=int)
+
     def reflow_width(self) -> int:
         return self.s.value("prefs/reflow_width", 80, type=int)
 
@@ -6923,6 +7059,16 @@ class PreferencesDialog(QDialog):
         self.fs_column.setSuffix(" 자")
         form.addRow("전체화면 편집 폭", self.fs_column)
         hint = QLabel("전체화면일 때만 적용됩니다. 창 모드에서는 창 크기를 따릅니다.")
+        hint.setStyleSheet("color: palette(mid); font-size: 11px;")
+        hint.setWordWrap(True)
+        form.addRow("", hint)
+
+        self.focus_column = QSpinBox()
+        self.focus_column.setRange(20, 120)
+        self.focus_column.setValue(self.prefs.focus_column())
+        self.focus_column.setSuffix(" 자")
+        form.addRow("집중 글쓰기 편집 폭", self.focus_column)
+        hint = QLabel("한글 한 글자의 폭을 단위로 합니다. 보기 ▶ 집중해서 글쓰기(Shift+F11)에서만 적용됩니다.")
         hint.setStyleSheet("color: palette(mid); font-size: 11px;")
         hint.setWordWrap(True)
         form.addRow("", hint)
@@ -7254,6 +7400,7 @@ class PreferencesDialog(QDialog):
             auto_close_drawer=self.auto_close_drawer.isChecked(),
             clean_sub_products=self.clean_sub_products.isChecked(),
             fullscreen_column=self.fs_column.value(),
+            focus_column=self.focus_column.value(),
             reflow_width=self.reflow_width.value(),
             reflow_single_line=self.reflow_single.isChecked(),
             auto_fetch_images=self.auto_fetch.isChecked(),
@@ -15856,6 +16003,7 @@ SHORTCUT_GROUPS = (
         ("목록 · 코드펜스 · 인용문 · 환경으로 감싸기 / 풀기", "Ctrl+Alt+L/N/K/Q/E / Ctrl+Alt+U"),
         ("선택한 줄 통째로 들여쓰기 / 내어쓰기(리스트 안 가림)", "Ctrl+] / Ctrl+["),
         ("문단 재배열", "Ctrl+Alt+R"),
+        ("줄 지우기 / 커서에서 줄 끝까지 지우기", "Ctrl+Shift+Backspace / Ctrl+Shift+Delete"),
         ("장/절 표제 수준 증가 / 감소(선택이 있으면 선택 범위, 없으면 현재 행)", "Ctrl+Alt+] / Ctrl+Alt+["),
         ("인터넷 주소 열기 — [글자](URL)·[글자][표지]·맨 주소(그림은 제외)", "Ctrl+클릭"),
         ("이전 위치로 / 다음 위치로", "Alt+←  /  Alt+→"),
@@ -15866,6 +16014,7 @@ SHORTCUT_GROUPS = (
         ("프론트매터 접기", "Ctrl+Shift+Y"),
         ("코드 펜스·`:::{환경}` 접기/펴기(커서 위치)", "Ctrl+Alt+Shift+H"),
         ("전체화면", "F11"),
+        ("집중해서 글쓰기(켜기·끄기)", "Shift+F11"),
         ("조판 미리보기 열기·닫기 / 지금 갱신", "F6 / Shift+F6"),
     )),
     ("도구", (
@@ -17952,6 +18101,51 @@ class TypesetPreview(QWidget):
             self._work = None
 
 
+class Toast(QLabel):
+    """집중 모드에서 상태 표시줄 대신 편집창 아래쪽에 잠깐 뜨는 알림."""
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.setWordWrap(True)
+        self.setAlignment(Qt.AlignCenter)
+        self.setAttribute(Qt.WA_TransparentForMouseEvents, True)
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self.hide)
+        self.hide()
+
+    def popup(self, text: str, ms: int, theme: "Theme"):
+        self.setStyleSheet(
+            f"QLabel {{ background: {theme.panel_bg}; color: {theme.fg};"
+            f" border: 1px solid {theme.marker}; border-radius: 6px;"
+            " padding: 6px 14px; }")
+        self.setText(text)
+        par = self.parentWidget()
+        w = max(120, min(par.width() - 40, 560))
+        self.setFixedWidth(w)
+        self.adjustSize()
+        self.move(max(0, (par.width() - self.width()) // 2),
+                  max(0, par.height() - self.height() - 28))
+        self.raise_()
+        self.show()
+        self._timer.start(ms if ms > 0 else 3000)
+
+
+class FocusAwareStatusBar(QStatusBar):
+    """집중 모드에서는 상태 표시줄이 숨어 있으므로, 거기로 가는 알림을
+    편집창 위의 Toast 로 돌려 보낸다."""
+
+    def __init__(self, host: "MainWindow"):
+        super().__init__()
+        self._host = host
+
+    def showMessage(self, text, timeout=0):
+        if getattr(self._host, "_focus_on", False):
+            self._host.show_toast(_T(text), timeout)
+            return
+        super().showMessage(text, timeout)
+
+
 class FloatingPanelWindow(QWidget):
     """오른쪽 날개(라벨 날개·TOC)를 떼어내서 띄우는 창.
 
@@ -19824,6 +20018,10 @@ class MainWindow(QMainWindow):
         self._title_dirty = False
         self._fake_fullscreen = False
         self._pre_fullscreen_geometry = None
+        #: 집중해서 글쓰기 모드와, 켜기 직전의 화면 상태(끌 때 되돌린다).
+        self._focus_on = False
+        self._focus_saved = {}
+        self._focus_bound = False
         self._settings = QSettings(self.ORG, self.APP)
         self.prefs = Prefs(self._settings)
         apply_extra_path(self.prefs.extra_path())       # 도구를 찾기 전에 PATH 에 얹는다
@@ -19847,6 +20045,7 @@ class MainWindow(QMainWindow):
         self.editor.smart_quotes_style = self.prefs.smart_quotes_style()
         self.editor.smart_punctuation = self.prefs.smart_punctuation()
         self.editor.set_fullscreen_column(self.prefs.fullscreen_column())
+        self.editor.set_focus_column(self.prefs.focus_column())
         self.editor.setLineWrapMode(
             QPlainTextEdit.WidgetWidth if self.prefs.word_wrap() else QPlainTextEdit.NoWrap)
         self.tag_bar = TagBar(self)
@@ -20085,6 +20284,9 @@ class MainWindow(QMainWindow):
         act(m, "복사", QKeySequence.Copy, self.editor.copy)
         act(m, "붙여넣기", QKeySequence.Paste, self.editor.paste)
         m.addSeparator()
+        act(m, "줄 지우기", "Ctrl+Shift+Backspace", self._delete_lines)
+        act(m, "커서에서 줄 끝까지 지우기", "Ctrl+Shift+Delete", self._delete_to_line_end)
+        m.addSeparator()
         act(m, "찾기(&F)…", QKeySequence.Find, lambda: self.open_find(False, False))
         act(m, "바꾸기(&R)…", QKeySequence.Replace, lambda: self.open_find(True, False))
         act(m, "작업공간에서 찾기(&W)…", "Ctrl+Shift+F",
@@ -20249,6 +20451,13 @@ class MainWindow(QMainWindow):
         self._act_fullscreen.setShortcut("F11")
         self._act_fullscreen.triggered.connect(self.toggle_fullscreen)
         m.addAction(self._act_fullscreen)
+        self._act_focus = QAction("집중해서 글쓰기(&Z)", self, checkable=True)
+        self._act_focus.setShortcut("Shift+F11")
+        self._act_focus.setToolTip(
+            "본문 폭을 고정하고 편집창 말고는 모두 숨깁니다. 보조 입력·수식 편집기·"
+            "미리보기 패널은 평소 단축키로 불러냅니다. 같은 키로 끕니다.")
+        self._act_focus.triggered.connect(self.set_focus_mode)
+        m.addAction(self._act_focus)
 
         m = self.menuBar().addMenu("컴파일(&C)")
         act(m, "마크업 점검(&K)", "Ctrl+Shift+K", self.run_lint)
@@ -20321,7 +20530,7 @@ class MainWindow(QMainWindow):
             "Language changed. Restart ndhmdWriter to apply it.")
 
     def _build_status(self):
-        bar = QStatusBar()
+        bar = FocusAwareStatusBar(self)
         self._ws_label = QLabel()
         self._env_label = QLabel()
         self._pos_label = QLabel()
@@ -21970,7 +22179,8 @@ class MainWindow(QMainWindow):
         #: 의도와 달리 제멋대로 닫혀 버린다.
         self._preview_auto_shown = False
         self.preview.setVisible(on)
-        self._settings.setValue("view/preview", on)
+        if not self._focus_on:          # 집중 모드에서 잠깐 부른 것은 설정으로 남기지 않는다
+            self._settings.setValue("view/preview", on)
         if on:
             sizes = self.vsplit.sizes()
             if sizes[1] < 60:
@@ -21978,6 +22188,137 @@ class MainWindow(QMainWindow):
                                       self.PREVIEW_HEIGHT])
             self.update_preview()
         self.editor.setFocus()
+
+    # -- 줄 지우기 -------------------------------------------------------------
+
+    def _editing_elsewhere(self) -> bool:
+        """찾기 칸 같은 다른 입력칸에 글자 입력 포커스가 있으면 True — 그 칸에서
+        누른 단축키가 편집창의 줄을 지우면 안 된다."""
+        fw = QApplication.focusWidget()
+        return (fw is not None and fw is not self.editor
+                and isinstance(fw, (QLineEdit, QPlainTextEdit, QTextEdit)))
+
+    def _delete_lines(self):
+        if not self._editing_elsewhere():
+            self.editor.delete_lines()
+
+    def _delete_to_line_end(self):
+        if not self._editing_elsewhere():
+            self.editor.delete_to_line_end()
+
+    # -- 집중해서 글쓰기 ---------------------------------------------------------
+
+    #: 집중 모드에서 잠그는(평소 단축키로도 못 여는) 패널 메뉴.
+    def _focus_locked_actions(self):
+        return (self._act_drawer, self._act_wing, self._act_toc, self._act_tspv)
+
+    def _bind_menu_actions(self):
+        """메뉴 막대를 숨기면 그 안의 단축키가 죽는다(막대가 안 보이면 Qt 가
+        단축키를 받지 않는다). 모든 메뉴 동작을 창 자체에도 달아 두면, 막대가
+        숨은 동안에도 같은 단축키가 계속 듣는다."""
+        if self._focus_bound:
+            return
+        self._focus_bound = True
+        seen = set()
+
+        def walk(menu):
+            for a in menu.actions():
+                sub = a.menu()
+                if sub is not None:
+                    walk(sub)
+                elif id(a) not in seen:
+                    seen.add(id(a))
+                    self.addAction(a)
+        walk_roots = [a.menu() for a in self.menuBar().actions() if a.menu() is not None]
+        for mn in walk_roots:
+            walk(mn)
+
+    def show_toast(self, text: str, ms: int = 0):
+        if getattr(self, "_toast", None) is None:
+            self._toast = Toast(self.editor)
+        self._toast.popup(text, ms, self._theme)
+
+    def set_focus_mode(self, on: bool):
+        on = bool(on)
+        self._act_focus.setChecked(on)
+        if on == self._focus_on:
+            return
+        if on:
+            self._enter_focus_mode()
+        else:
+            self._leave_focus_mode()
+        self.editor.setFocus()
+
+    def _enter_focus_mode(self):
+        self._bind_menu_actions()
+        sv = {
+            "menubar": not self.menuBar().isHidden(),
+            "status": not self.statusBar().isHidden(),
+            "drawer_box": not self.drawer_box.isHidden(),
+            "wing_box": not self.wing_box.isHidden(),
+            "tspv": not self.tspv.isHidden(),
+            "preview": not self.preview.isHidden(),
+            "tag_bar": not self.tag_bar.isHidden(),
+            "act_preview": self._act_preview.isChecked(),
+            "sizes": list(self.splitter.sizes()),
+            "vsplit": list(self.vsplit.sizes()),
+            "floats": {k: not w.isHidden() for k, w in self._floating.items()},
+        }
+        self._focus_saved = sv
+        self._focus_on = True
+        # 별도 창으로 떠 있는 입력 보조 창은 닫기만 한다(끌 때 다시 열지 않는다).
+        for name in ("_accent_panel", "_math_symbol_panel", "_color_palette", "_pmime_panel"):
+            w = getattr(self, name, None)
+            if w is not None and w.isVisible():
+                w.hide()
+        for w in self._floating.values():
+            w.hide()
+        self.drawer_box.hide()
+        self.wing_box.hide()
+        self.tspv.hide()
+        self.tag_bar.hide()
+        self.preview.hide()
+        self._act_preview.setChecked(False)
+        self._preview_auto_shown = False
+        self.menuBar().hide()
+        self.statusBar().hide()
+        for a in self._focus_locked_actions():
+            a.setEnabled(False)
+        self.editor.set_focus_column(self.prefs.focus_column())
+        self.editor.set_focus_mode(True)
+
+    def _leave_focus_mode(self):
+        sv = self._focus_saved
+        self._focus_on = False
+        self.editor.set_focus_mode(False)
+        for a in self._focus_locked_actions():
+            a.setEnabled(True)
+        self.menuBar().setVisible(sv.get("menubar", True))
+        self.statusBar().setVisible(sv.get("status", True))
+        if getattr(self, "_toast", None) is not None:
+            self._toast.hide()
+        # 패널이 아직 떠 있어도 먼저 닫지 않고, 켜기 전 모양 그대로 되돌린다.
+        self.preview.setVisible(sv.get("preview", False))
+        self._act_preview.setChecked(sv.get("act_preview", False))
+        self.tag_bar.setVisible(sv.get("tag_bar", True))
+        self.drawer_box.setVisible(sv.get("drawer_box", True))
+        self.wing_box.setVisible(sv.get("wing_box", True))
+        for k, w in self._floating.items():
+            if sv.get("floats", {}).get(k):
+                w.show()
+        if sv.get("tspv") and "tspv" not in self._floating:
+            self.tspv.show()
+        if sv.get("tspv"):
+            self.tspv.shown()
+        sizes = sv.get("sizes")
+        if sizes and len(sizes) == self.splitter.count():
+            self.splitter.setSizes(sizes)
+        vs = sv.get("vsplit")
+        if vs and len(vs) == self.vsplit.count():
+            self.vsplit.setSizes(vs)
+        if sv.get("act_preview"):
+            self.update_preview()
+        self._focus_saved = {}
 
     def _restore_vsplit(self):
         saved = self._settings.value("view/vsplit")
@@ -22002,8 +22343,8 @@ class MainWindow(QMainWindow):
         멈춘 뒤 설정된 시간"이 지나야 _on_auto_preview_timeout() 이
         불린다."""
         self._auto_preview_timer.stop()
-        if not self.prefs.auto_preview():
-            return
+        if self._focus_on or not self.prefs.auto_preview():
+            return          # 집중 모드에서는 자동 미리보기를 쓰지 않는다 — 단축키로만 부른다
         self._auto_preview_timer.setInterval(int(self.prefs.auto_preview_delay() * 1000))
         self._auto_preview_timer.start()
 
@@ -22012,7 +22353,7 @@ class MainWindow(QMainWindow):
         수식·그림·표가 있으면 미리보기 패널을 스스로 연다. 없으면 —
         그 패널이 스스로 연 것이었을 때만 — 스스로 닫는다(사용자가
         Ctrl+Shift+P 로 직접 켜 둔 거라면 그대로 둔다)."""
-        if not self.prefs.auto_preview():
+        if self._focus_on or not self.prefs.auto_preview():
             return
         text = self.editor.toPlainText()
         pos = self.editor.textCursor().position()
@@ -25091,6 +25432,8 @@ class MainWindow(QMainWindow):
         if not self.confirm_discard_all("앱 종료"):
             event.ignore()
             return
+        if self._focus_on:
+            self.set_focus_mode(False)      # 숨겨 둔 칸 폭이 설정으로 저장되지 않게
         # 열려 있는 AI 도우미 창은 먼저 닫아 실행 중인 외부 도구(claude·codex·agy)를 중단한다.
         # 창과 그 안의 QProcess 는 이 창의 자식이라, 그냥 두면 앱이 해체되는 도중에 실행 중인
         # 프로세스가 같이 파괴된다(macOS 에서 종료할 때 충돌 알림이 뜬다는 보고).
@@ -27082,6 +27425,7 @@ class MainWindow(QMainWindow):
         self.editor.smart_quotes_style = self.prefs.smart_quotes_style()
         self.editor.smart_punctuation = self.prefs.smart_punctuation()
         self.editor.set_fullscreen_column(self.prefs.fullscreen_column())
+        self.editor.set_focus_column(self.prefs.focus_column())
         self._apply_theme(self.prefs.resolved_theme())
         self._apply_item_gap(force=True)
 
@@ -28151,6 +28495,14 @@ _EN = {
     "책 전체 컴파일이 성공하면, 그 책에 포함된 하위 파일의 .tex·.nmdsync·.synctex 를\n지웁니다(이전에 '이 파일만' 컴파일해서 생긴 낡은 것). PDF 는 지우지 않습니다.\n정방향 검색은 하위 파일 자신의 .nmdsync 와 PDF 가 있으면 그쪽으로,\n없으면 책의 PDF 로 갑니다.": "When the whole book compiles successfully, the .tex, .nmdsync and .synctex files of the sub-files in that book are deleted (stale leftovers from compiling 'this file only'). PDFs are not deleted. Forward search uses the sub-file's own .nmdsync and PDF if present, otherwise the book's PDF.",
     ' 자': ' chars',
     '전체화면 편집 폭': 'Full-screen editor width',
+    '집중 글쓰기 편집 폭': 'Focus-writing editor width',
+    '한글 한 글자의 폭을 단위로 합니다. 보기 ▶ 집중해서 글쓰기(Shift+F11)에서만 적용됩니다.': 'Measured in the width of one Hangul syllable. Applies only in View ▶ Focus writing (Shift+F11).',
+    '줄 지우기': 'Delete line',
+    '집중해서 글쓰기(켜기·끄기)': 'Focus writing (on/off)',
+    '줄 지우기 / 커서에서 줄 끝까지 지우기': 'Delete line / delete to end of line',
+    '커서에서 줄 끝까지 지우기': 'Delete to end of line',
+    '집중해서 글쓰기(&Z)': 'Focus writing(&Z)',
+    '본문 폭을 고정하고 편집창 말고는 모두 숨깁니다. 보조 입력·수식 편집기·미리보기 패널은 평소 단축키로 불러냅니다. 같은 키로 끕니다.': 'Fixes the text width and hides everything except the editor. Accent input, the math editor and the preview panel are summoned with their usual shortcuts. The same key turns it off.',
     '전체화면일 때만 적용됩니다. 창 모드에서는 창 크기를 따릅니다.': 'Applies only in full-screen mode. In windowed mode the window size is used.',
     '문단 재배열 너비': 'Paragraph reflow width',
     '한 줄로 합치기(끄면 위 너비에서 줄바꿈)': 'Join into one line (when off, wrap at the width above)',
