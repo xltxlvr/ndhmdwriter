@@ -1,6 +1,6 @@
 ---
 title: ndhmdWriter 사용자 설명서 (참조편) — 초고
-author: ndhmdWriter 0.18.1 기준
+author: ndhmdWriter 0.19.2 기준
 toplevel: chapter
 setup: [articlelike.nmd,defaultnoto.nmd]
 classoption+: chapter
@@ -541,7 +541,9 @@ ksruncltex 최신판(rev5)의 `--missingchar`는 작업 폴더에 `ksruncltex_mi
   프레임 & \texttt{=\allowbreak{}=\allowbreak{}=\allowbreak{}=\allowbreak{}…\{…\}} (등호 4개 이상). \texttt{=\allowbreak{}=\allowbreak{}=\allowbreak{}=\allowbreak{}}만 있는 줄이 닫기 & 환경 이름 색 이탤릭 \\
   제목 & \texttt{\#}\~{}\texttt{\#\#\#\#\#\#} + 공백 + 제목글 (+ 선택적 \texttt{\{속성\}}) & 제목글은 굵게·제목 색. 1\~{}3단계는 글자가 +3/+2/+1pt 커진다. 줄 끝 \texttt{\{…\}}는 흐린 이탤릭. 제목 줄 안의 강조·수식·링크는 칠하지 않는다 \\
   줄 주석 & 줄 \textbf{맨 앞}의 \texttt{/\allowbreak{}/\allowbreak{}} & 주석 색 이탤릭 \\
-  가로선 & \texttt{***} 또는 \texttt{-\allowbreak{}-\allowbreak{}-\allowbreak{}} 3개 이상만 있는 줄 & 흐린 색 굵게 \\
+  가로선 & \texttt{***} 또는 \texttt{-\allowbreak{}-\allowbreak{}-\allowbreak{}} 3개 이상만 있는 줄. 사이에 공백·탭을 끼운 \texttt{* * *}, \texttt{- - -}도 같다(ndhmd4tex 0.3x) & 흐린 색 굵게 \\
+  환경 안의 머릿표 & \texttt{:\allowbreak{}:\allowbreak{}:\allowbreak{}\{enumerate\}} 안의 \texttt{a.} \texttt{(1)} \texttt{i.} \texttt{가.} \texttt{①} 같은 줄머리 표지(ndhmd4tex 0.3x). \texttt{method=short}이면 \texttt{(가).}처럼 공백 없는 8자 이하 낱말 + 마침표도 & 표지는 흐린 색. 변환기처럼 \textbf{첫 머릿표가 스타일을 정하고 뒤따르는 것은 값이 같거나 하나 큰 것만} 새 항목으로 본다 — \texttt{p. 12}·\texttt{B. Russell} 같은 이어 쓴 줄은 칠하지 않는다. 환경 밖의 \texttt{a.}는 문단 글자이다. 머릿표를 중괄호로 싼 \texttt{\{B\}. Russell}·\texttt{\{-\} …}·\texttt{\{(가)\}. …}는 변환기가 평범한 글로 넘기므로 칠하지 않는다 \\
+  설명 환경의 정의 & \texttt{:\allowbreak{}:\allowbreak{}:\allowbreak{}\{description\}} 안에서 \texttt{:} (또는 \texttt{: 설명})로 시작하는 줄과, 그 바로 앞(빈 줄 건너뜀)의 들여쓰지 않은 줄 & \texttt{:}는 흐린 색, 용어 줄은 굵게 \\
   표 구분줄 & \texttt{|\allowbreak{}-\allowbreak{}-\allowbreak{}-\allowbreak{}|\allowbreak{}:\allowbreak{}-\allowbreak{}-\allowbreak{}:\allowbreak{}|\allowbreak{}} 꼴 & 흐린 색 \\
 \bottomrule
 \end{tblr}
@@ -586,6 +588,7 @@ ksruncltex 최신판(rev5)의 `--missingchar`는 작업 폴더에 `ksruncltex_mi
 \bottomrule
 \end{tblr}
 
+- **줄을 넘지 못한다**(ndhmd4tex 0.36.0). `*`·`**`·`***`·`~~`·`_`·`__`·`^^` 서식은 소스의 줄바꿈을 넘어 짝지어지지 않는다. 여는 표지와 닫는 표지가 서로 다른 줄에 있으면 변환기도 서식을 걸지 않고 표지가 글자 그대로 남으며, 편집창도 그렇게 칠한다(편집창은 처음부터 줄 하나씩 칠한다). 또 여는 `*`·`**`·`***`·`~~` **바로 뒤가 공백이고 그 뒤에 같은 표지가 오면**(`* *`, `** *`, `~~ ~`) 여는 표지로 보지 않는다. 옛 원고에서 줄을 넘던 서식은 `컴파일 ▶ 마크업 점검`이 변환기의 점검(0.36.0 이상)으로 경고한다.
 - 강조 표지는 닫는 쪽 뒤의 경계를 검사하지 않으므로 `*강조*가`처럼 조사가 붙어도 강조로 칠한다. `_산세_`·`__산세 굵게__`(ndhmd4tex 0.27.0)는 예외로, 여는 `_` 바로 앞이 단어 글자(한글 포함)가 아니고 닫는 `_` 바로 뒤가 영문자·숫자·`_`가 아닐 때만 표지로 본다(`snake_case`, `한글_변수_이름`, 파일 이름은 그대로이고 `_산세_는`처럼 한글 조사가 붙는 것은 된다). 링크 주소와 맨 주소 안의 `_`는 건너뛴다. 파이프 표 미리보기에서도 같은 규칙으로 산세 글꼴을 흉내 낸다. 0.27.0 미만의 ndhmd4tex는 `_`를 글자 그대로 내므로 그 경우 칠한 것과 결과가 다르다.
 - 코드·수식·포함·라벨·원시 속성 안은 강조 규칙이 건너뛴다. 강조는 한 줄 안에서만 짝을 찾는다.
 - 칠하기의 한계: `$5와 $6`처럼 금액을 쓴 줄이 수식으로 칠해질 수 있고, `2 * 3 * 4`는 사이가 기울임으로 칠해진다. 이중 백틱 인라인 코드(`` ``a`b`` ``)를 인식하는 규칙은 없다. 이것은 **칠하기**의 한계이며 실제 조판은 ndhmd4tex가 한다.
@@ -665,7 +668,7 @@ Qt 기본 동작이다(일반 텍스트 삽입). 이미지·파일·URL을 마�
   인용문으로 감싸기 & \texttt{Ctrl+\allowbreak{}Alt+\allowbreak{}Q} & 줄 앞에 \texttt{> }, 빈 줄은 \texttt{>}만. 이미 인용문이어도 한 겹 더 씌운다 \\
   환경으로 감싸기… & \texttt{Ctrl+\allowbreak{}Alt+\allowbreak{}E} & 환경 이름을 묻고("환경으로 감싸기", "환경 이름:") \texttt{:\allowbreak{}:\allowbreak{}:\allowbreak{}\{이름\}} … \texttt{:\allowbreak{}:\allowbreak{}:\allowbreak{}}로 감싼다. 이름을 영문으로 시작하지 않으면 "감싼 것 풀기"가 인식하지 못할 수 있다〔확인 필요〕 \\
   감싼 것 풀기 & \texttt{Ctrl+\allowbreak{}Alt+\allowbreak{}U} & 아래 순서로 첫 번째 해당하는 것을 푼다. ①코드펜스(첫·마지막 줄이 펜스) ②환경(\texttt{:\allowbreak{}:\allowbreak{}:\allowbreak{}\{…\}} … \texttt{:\allowbreak{}:\allowbreak{}:\allowbreak{}}) ③인용문(비어 있지 않은 줄이 모두 \texttt{>}로 시작, 한 겹) ④목록(하나라도 표지가 있으면 모든 줄에서 표지 제거). 해당 없으면 \texttt{풀 수 있는 목록·펜스·환경이 없습니다} \\
-  문단 재배열 & \texttt{Ctrl+\allowbreak{}Alt+\allowbreak{}R} & (0.4.96부터 코드펜스 안, 목록 항목·표 줄이 든 문단, 링크가 든 문단은 건드리지 않는다.) 빈 줄로 나뉜 문단을 환경설정의 "문단 재배열 너비"(기본 80자)로 다시 접는다. "한 줄로 합치기"를 켜면 문단마다 한 줄로 합친다. 모든 줄이 \texttt{>}로 시작하는 문단은 표지를 떼고 접은 뒤 줄마다 \texttt{> }를 다시 붙인다 \\
+  문단 재배열 & \texttt{Ctrl+\allowbreak{}Alt+\allowbreak{}R} & (0.4.96부터 코드펜스 안, 목록 항목·표 줄이 든 문단, 링크가 든 문단은 건드리지 않는다.) 빈 줄로 나뉜 문단을 환경설정의 "문단 재배열 너비"(기본 80자)로 다시 접는다. "한 줄로 합치기"를 켜면 문단마다 한 줄로 합친다. 모든 줄이 \texttt{>}로 시작하는 문단은 표지를 떼고 접은 뒤 줄마다 \texttt{> }를 다시 붙인다. \texttt{:::\{enumerate\}}·\texttt{\{itemize\}}·\texttt{\{description\}} 안의 줄은 접지 않는다(머릿표·\texttt{: 정의}가 뭉치지 않게). 제목 줄(\texttt{\#…})은 빈 줄 없이 본문이 붙어 있어도 문단에서 떼어 홀로 두며, 홀로 있는 제목은 길어도 접지 않는다(0.19.1) \\
 \bottomrule
 \end{tblr}
 

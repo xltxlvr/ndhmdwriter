@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.18.1"
+__version__ = "0.19.2"
 
 from contextlib import contextmanager
 
@@ -166,7 +166,9 @@ FRONTMATTER_RE = re.compile(r"^---\s*\n(.*?)\n---\s*(?:\n|$)", re.DOTALL)
 FRONTMATTER_OPEN_RE = re.compile(r"^---\s*$")
 FRONTMATTER_CLOSE_RE = re.compile(r"^(?:---|\.\.\.)\s*$")
 
-FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,})[ \t]*([a-zA-Z0-9_-]*)[ \t]*$")
+# 언어 칸에는 `{=포맷}`(Pandoc 의 raw 블록 표시)도 올 수 있다(ndhmd4tex 0.3x).
+FENCE_OPEN_RE = re.compile(
+    r"^ {0,3}(`{3,})[ \t]*(\{=[a-zA-Z][a-zA-Z0-9_+-]*\}|[a-zA-Z0-9_-]*)[ \t]*$")
 FENCE_OPEN_LOOSE_RE = re.compile(r"^ {0,3}(`{3,})[ \t]*([^`]*)$")   # showexam 용
 FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,})[ \t]*$")
 
@@ -201,13 +203,96 @@ SMART_QUOTE_PAIRS = {
 #: 짝과 별개로 켜고 끌 수 있다. 한국어식(cjk) 따옴표를 고르면 편의상
 #: 같이 켜 주지만, 그 뒤로는 각자 독립적으로 바꿀 수 있다.
 SMART_PUNCTUATION_PAIRS = {".": "\u3002", ",": "\u3001"}
-HR_STAR_RE = re.compile(r"^\*{3,}\s*$")
-HR_DASH_RE = re.compile(r"^-{3,}\s*$")
+# `* * *` · `- - -` 처럼 공백을 끼운 것도 CommonMark 의 주제 구분선이다(ndhmd4tex 0.3x).
+HR_STAR_RE = re.compile(r"^(?:\*[ \t]*){3,}$")
+HR_DASH_RE = re.compile(r"^(?:-[ \t]*){3,}$")
 
 UL_RE = re.compile(r"^(\s*)[-*+](?:\s+|(?=\[))(.*)$")
 OL_RE = re.compile(r"^(\s*)(\d+)[.)](?:\s+|(?=\[))(.*)$")
 DESC_RE = re.compile(r"^(\s*)(\S.*?)\s+::(?!:)(?:\s+(.*?))?\s*$")
-DESC_BRACE_RE = re.compile(r"^(\s*)\{([^{}]+)\}[ \t]*::(?:[ \t]{2,}(.*?))?[ \t]*$")
+# 용어 안에는 한 단계의 {..} 도 올 수 있다 — `[^x]{markonly}` 같은 각주 꼬리표나 `\textbf{x}`.
+DESC_BRACE_RE = re.compile(
+    r"^(\s*)\{((?:[^{}]|\{[^{}]*\})+)\}[ \t]*::(?:[ \t]{2,}(.*?))?[ \t]*$")
+
+# ---------------------------------------------------------------------------
+# 환경 안의 라벨 목록 `:::{enumerate}` 의 머릿표(a. (1) i. 가. ①)와 `:::{description}` 의 `: 정의` 표지.
+# ndhmd4tex 0.3x 의 같은 이름 정규식·함수를 그대로 옮긴 것이다(_lb_* / _DEF_MARK_RE).
+# ---------------------------------------------------------------------------
+_DEF_MARK_RE = re.compile(r"^:(?!:)(?:[ \t]+(.*)|)$")
+_LB_GANA = "가나다라마바사아자차카타파하"
+_LB_JASO = "ㄱㄴㄷㄹㅁㅂㅅㅇㅈㅊㅋㅌㅍㅎ"
+_LB_TOK = "[0-9]+|[A-Za-z]+|[" + _LB_GANA + "]|[" + _LB_JASO + "]"
+_LB_SYM = "①-⑳⑴-⒇"          # 원숫자 ①(U+2460)–⑳, 괄호숫자 ⑴(U+2474)–⒇
+_LB_ESC1_RE = re.compile(r"^(\s*)\{([-*+]|[^{}\s\\]+)\}([.)])(.*)$")
+# method=short 의 자유 라벨: 공백 없는 8자 이하 토큰이 마침표로 끝나고 같은 줄에 본문이 이어진다.
+# `(가).` `가나다.` `Q1.` 따위. 표준 머릿표(1. a. 가. …)는 이 앞에서 먼저 걸린다.
+_LB_FREE_RE = re.compile(r"^(\s*)(?P<tok>[^\s\x01]{1,8}\.)[ \t]+(?P<rest>\S.*)$")
+_LB_ESC2_RE = re.compile(r"^(\s*)\{([-*+" + _LB_SYM + r"]|\((?:" + _LB_TOK + r")\))\}(.*)$")
+_LB_LABEL_RE = re.compile(
+    r"^(\s*)(?:\((?P<t1>" + _LB_TOK + r")\)|(?P<t2>" + _LB_TOK + r")(?P<d>[.)]))(?:\s+|$)(?P<rest>.*)$")
+_LB_SYM_RE = re.compile(r"^(\s*)(?P<t>[" + _LB_SYM + r"])(?:\s+|$)(?P<rest>.*)$")
+_LB_ROMAN = {"i": 1, "v": 5, "x": 10, "l": 50, "c": 100, "d": 500, "m": 1000}
+
+
+def _to_roman(n):
+    out = ""
+    for v, r in ((1000, "m"), (900, "cm"), (500, "d"), (400, "cd"), (100, "c"), (90, "xc"),
+                 (50, "l"), (40, "xl"), (10, "x"), (9, "ix"), (5, "v"), (4, "iv"), (1, "i")):
+        while n >= v:
+            out += r
+            n -= v
+    return out
+
+
+def _roman_val(tok):
+    t = tok.lower()
+    if not t or any(ch not in _LB_ROMAN for ch in t):
+        return None
+    tot = 0
+    for i, ch in enumerate(t):
+        v = _LB_ROMAN[ch]
+        tot += -v if i + 1 < len(t) and _LB_ROMAN[t[i + 1]] > v else v
+    return tot if _to_roman(tot) == t else None
+
+
+
+def _lb_candidates(tok):
+    """토큰이 될 수 있는 스타일들과 값: [(스타일, 값)]. 우선순위 순."""
+    if tok.isascii() and tok.isdigit():
+        return [("arabic", int(tok))]
+    if len(tok) == 1 and tok in _LB_GANA:
+        return [("gana", _LB_GANA.index(tok) + 1)]
+    if len(tok) == 1 and tok in _LB_JASO:
+        return [("jaso", _LB_JASO.index(tok) + 1)]
+    if len(tok) == 1 and "①" <= tok <= "⑳":
+        return [("onum", ord(tok) - 0x2460 + 1)]
+    if len(tok) == 1 and "⑴" <= tok <= "⒇":
+        return [("pnum", ord(tok) - 0x2474 + 1)]
+    if not tok.isalpha() or not tok.isascii() or not (tok.islower() or tok.isupper()):
+        return []
+    low = tok.islower()
+    out = []
+    rv = _roman_val(tok)
+    if rv is not None:
+        out.append(("lroman" if low else "uroman", rv))
+    if len(tok) == 1:
+        out.append(("lalpha" if low else "ualpha", ord(tok.lower()) - 96))
+    return out
+
+
+def _lb_marker(line):
+    """줄이 라벨 머릿표면 (들여쓰기, 토큰, 구분 스타일, 본문), 아니면 None.
+    구분 스타일: period / rparen / both."""
+    m = _LB_LABEL_RE.match(line)
+    if not m:
+        m = _LB_SYM_RE.match(line)
+        if m:
+            return len(m.group(1)), m.group("t"), "none", m.group("rest")
+        return None
+    if m.group("t1"):
+        return len(m.group(1)), m.group("t1"), "both", m.group("rest")
+    return len(m.group(1)), m.group("t2"), ("period" if m.group("d") == "." else "rparen"), m.group("rest")
+
 QUOTE_RE = re.compile(r"^>\s?(.*)$")
 #: 파이프 표 바로 아래 줄에 오는 옵션 줄 — `{env=long,caption="…"}` (헤딩의 `{…}` 와 같은 속성 문법).
 #: 앞 줄이 표 행일 때만 옵션 줄로 본다.
@@ -580,12 +665,17 @@ RAW_ATTR_RE = re.compile(r"\{=([a-zA-Z][a-zA-Z0-9_+-]*)\}")
 # 이런 것이 전부 강조로 인식되지 않는다. 그래서 경계 가드가 앞뒤 어디에도
 # 없고, `_` 는 강조 표지가 아니다(`*` 만 쓴다).
 #
+# 0.36.0 부터 이 서식들은 소스의 줄바꿈을 넘지 못한다(변환기는 문단의 줄들을 이을 때 줄 경계
+# 표지를 넣어 규칙이 그것을 넘지 못하게 한다). 편집창은 소스 줄 하나(Qt 블록 하나)씩 칠하므로
+# 처음부터 같은 동작이다 — 줄을 넘는 짝은 칠하지 않는다. 또 여는 표지(`*` `**` `***` `~~`) 바로 뒤가
+# "공백 + 같은 표지"이면(`* * *` 따위) 여는 표지로 보지 않는다.
+#
 # 표지 길이를 같이 들고 다니는 이유는 아래 _paint_emphasis 주석에 있다.
 EMPHASIS_RULES = (
-    (re.compile(r"\*\*\*(.+?)\*\*\*"), "f_bold_italic", 3),
-    (re.compile(r"\*\*(.+?)\*\*"), "f_bold", 2),
-    (re.compile(r"\*(.+?)\*"), "f_italic", 1),
-    (re.compile(r"~~(.+?)~~"), "f_strike", 2),
+    (re.compile(r"\*\*\*(?!\s+\*)(.+?)\*\*\*"), "f_bold_italic", 3),
+    (re.compile(r"\*\*(?!\s+\*)(.+?)\*\*"), "f_bold", 2),
+    (re.compile(r"\*(?!\s+\*)(.+?)\*"), "f_italic", 1),
+    (re.compile(r"~~(?!\s+~)(.+?)~~"), "f_strike", 2),
     # `_산세_` · `__산세 굵게__` (ndhmd4tex 0.27.0). 여는 `_` 는 바로 앞이 단어 글자(한글 포함)가 아닐 때만,
     # 닫는 `_` 는 바로 뒤가 ASCII 영숫자·`_` 가 아닐 때만 표지다 — snake_case·한글_변수_이름·파일 이름은 그대로 둔다.
     (re.compile(r"(?<!\w)__(?=[^\s_])(.+?)(?<=[^\s_])__(?![A-Za-z0-9_])"), "f_sans_bold", 2),
@@ -1347,8 +1437,17 @@ class NdhmdHighlighter(QSyntaxHighlighter):
         opt_start = -1          # 목록 옵션 블록 `{!…}` 의 시작 위치(없으면 -1)
         marker_span = None      # 목록 부호(`*` `-` `+`) 자리 — 강조 규칙이 걸치지 못하게 막는다
         if pos == 0:
+            envmk = self._env_marker(text) if s["env"] > 0 else None
             m = QUOTE_RE.match(text)
-            if m:
+            if envmk is not None:
+                # :::{enumerate} 의 머릿표, :::{description} 의 `: 정의` 표지와 용어(ndhmd4tex 0.3x)
+                if envmk[2] == "term":
+                    self.setFormat(envmk[0], envmk[1] - envmk[0], self.f_bold)
+                else:
+                    self.setFormat(envmk[0], envmk[1] - envmk[0], self.f_marker)
+                    marker_span = (envmk[0], envmk[1])
+                    opt_start = -1
+            elif m:
                 self.setFormat(0, m.start(1), self.f_marker)
                 self.setFormat(m.start(1), n - m.start(1), self.f_quote)
             else:
@@ -1525,6 +1624,108 @@ class NdhmdHighlighter(QSyntaxHighlighter):
                 for k in range(end - marker, end):
                     consumed[k] = 1
                 i = end
+
+    # -- 환경 안의 목록 표지 -----------------------------------------------------
+
+    _ENV_SCAN_CAP = 400
+
+    def _env_context(self):
+        """지금 줄을 감싼 `:::{…}` 환경의 (이름, 속성 글, 그 안쪽 앞 줄들). 없거나 너무 멀면 None.
+        앞 블록을 거슬러 올라가며 `:::` 짝을 센다(코드펜스 안의 줄은 환경 줄로 세지 않는다)."""
+        b = self.currentBlock().previous()
+        depth, lines, n = 0, [], 0
+        while b.isValid() and n < self._ENV_SCAN_CAP:
+            n += 1
+            t = b.text()
+            if self._decode(b.userState())["span"] == SPAN_FENCE:
+                lines.append("~")          # 펜스 안은 목록 줄도 환경 줄도 아니다
+            elif ENV_CLOSE_RE.match(t):
+                depth += 1
+                lines.append(t)
+            else:
+                m = ENV_OPEN_RE.match(t)
+                if m:
+                    if depth == 0:
+                        lines.reverse()
+                        return m.group(1), m.group(2) or "", lines
+                    depth -= 1
+                lines.append(t)
+            b = b.previous()
+        return None
+
+    @staticmethod
+    def _lb_accepts(prev_lines, line):
+        """변환기(_parse_labeled_list)처럼: 첫 머릿표가 스타일을 정하고, 뒤따르는 머릿표는 값이
+        직전과 같거나 하나 큰 것만 새 항목이다(`p. 12` 같은 이어 쓴 줄을 거른다)."""
+        mk = _lb_marker(line.expandtabs(4))
+        if not mk:
+            return False
+        nb = [l.expandtabs(4) for l in prev_lines if l.strip()]
+        if not nb:
+            return True                      # 환경의 첫 줄
+        m0 = _lb_marker(nb[0])
+        if not m0:
+            return False
+        base, delim = m0[0], m0[2]
+        cur = dict(_lb_candidates(m0[1]))
+        if not cur:
+            return False
+        for l in nb[1:]:
+            if len(l) - len(l.lstrip(" ")) > base:
+                continue
+            m = _lb_marker(l)
+            if not m or m[2] != delim:
+                continue
+            ok = {st: v for st, v in _lb_candidates(m[1]) if st in cur and v in (cur[st], cur[st] + 1)}
+            if ok:
+                cur = ok
+        ln = line.expandtabs(4)
+        if len(ln) - len(ln.lstrip(" ")) > base or mk[2] != delim:
+            return False
+        return any(st in cur and v in (cur[st], cur[st] + 1) for st, v in _lb_candidates(mk[1]))
+
+    def _env_marker(self, text: str):
+        """환경 안의 줄이 라벨 머릿표·`: 정의` 표지·설명 용어면 (시작, 끝, 종류), 아니면 None."""
+        if not text.strip():
+            return None
+        # `{B}. Russell` · `{-} …` · `{(가)}. …` 처럼 머릿표를 중괄호로 싼 줄은 변환기가 먼저 이스케이프로
+        # 걸러 평범한 글로 넘긴다(_lb_escape). 자유 라벨(method=short)보다 먼저 봐야 `{(가)}.` 가 걸리지 않는다.
+        if _LB_ESC1_RE.match(text) or _LB_ESC2_RE.match(text):
+            return None
+        # `: 정의`
+        if _DEF_MARK_RE.match(text):
+            ctx = self._env_context()
+            if ctx and ctx[0] == "description":
+                return 0, 1, "def"
+            return None
+        # 설명 용어: 들여쓰지 않은 줄 바로 뒤(빈 줄 건너뛰고)가 `: 정의` 줄
+        if text[:1] not in (" ", "\t"):
+            nb = self.currentBlock().next()
+            k = 0
+            while nb.isValid() and not nb.text().strip() and k < 20:
+                nb = nb.next()
+                k += 1
+            if nb.isValid() and _DEF_MARK_RE.match(nb.text()):
+                ctx = self._env_context()
+                if ctx and ctx[0] == "description":
+                    return 0, len(text.rstrip()), "term"
+                return None
+        m = _LB_LABEL_RE.match(text) or _LB_SYM_RE.match(text)
+        free = None
+        if not m and text[:1] not in (" ", "\t"):
+            free = _LB_FREE_RE.match(text)
+        if not m and not free:
+            return None
+        ctx = self._env_context()
+        if not ctx or ctx[0] != "enumerate":
+            return None
+        if m:
+            if self._lb_accepts(ctx[2], text):
+                return len(m.group(1)), m.start("rest"), "label"
+            return None
+        if re.search(r"\bmethod\s*=\s*[\"']?short", ctx[1]):
+            return len(free.group(1)), free.start("rest"), "label"
+        return None
 
     def _paint_urls(self, text: str, pos: int, protected):
         """[글자](주소) · [글자][표지] · 맨 주소에 밑줄과 링크 색을 준다.
@@ -3794,7 +3995,8 @@ INCLUDE_LINE_RE = re.compile(r"^\s*\{\{([^{}\n]+?)\}\}\s*$")
 #: ndhmd4tex 의 COMMENT_RE 와 같은 규칙: 닫힌 `<!-- … -->` 만 주석이고(여러 줄 가능),
 #: 백틱 바로 옆의 것은 제외한다. 코드 펜스 안은 주석을 찾지 않는다.
 _MD_COMMENT_RE = re.compile(r"(?<!`)<!--.*?-->(?!`)", re.DOTALL)
-_MD_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,})[ \t]*([a-zA-Z0-9_-]*)[ \t]*$")   # ndhmd4tex 와 같은 규칙
+_MD_FENCE_OPEN_RE = re.compile(      # ndhmd4tex 와 같은 규칙(```{=latex} 같은 raw 블록 포함)
+    r"^ {0,3}(`{3,})[ \t]*(\{=[a-zA-Z][a-zA-Z0-9_+-]*\}|[a-zA-Z0-9_-]*)[ \t]*$")
 _MD_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,})[ \t]*$")
 _LINE_BREAKS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
 
@@ -8559,6 +8761,24 @@ class SelectionTransform:
                     fenced.add(i)
                     fence_len = len(m.group(1))
 
+        # :::{enumerate}·{itemize}·{description} 안의 줄은 접지 않는다 — 머릿표(`a.` `(1)`)와 `: 정의`는
+        # 목록 표지(LIST_PREFIX_RE)가 아니라서, 합치면 목록이 한 문단으로 뭉쳐 버린다(ndhmd4tex 0.3x).
+        in_list_env = set()
+        stack = []
+        for i, line in enumerate(lines):
+            if i in fenced:
+                continue
+            m = ENV_OPEN_RE.match(line)
+            if m:
+                stack.append(m.group(1))
+                continue
+            if ENV_CLOSE_RE.match(line):
+                if stack:
+                    stack.pop()
+                continue
+            if any(e in ("enumerate", "itemize", "description") for e in stack) or _DEF_MARK_RE.match(line):
+                in_list_env.add(i)
+
         def keep_as_is(group_lines):
             # 목록 항목·표 줄이 있는 문단, 링크 [글](주소)·[글][표지] 가 든 문단,
             # 코드펜스 줄은 접지 않고 그대로 둔다 — 합치면 구조가 깨진다.
@@ -8567,6 +8787,29 @@ class SelectionTransform:
                         or LINK_RE.search(l) or REFLINK_RE.search(l)):
                     return True
             return False
+
+        # ATX 제목은 앞뒤에 빈 줄이 없어도 스스로 블록이다 — 변환기가 그렇게 읽는다(ndhmd4tex 0.31.4).
+        # 제목 줄을 문단에서 떼어 홀로 두고, 홀로 있는 제목은 접지도 않는다(길다고 접으면 둘째 줄이
+        # 본문이 되어 버린다).
+        split_groups, idx = [], 0
+        for group in groups:
+            if not group:
+                split_groups.append(group)
+                idx += 1
+                continue
+            cur = []
+            for off, l in enumerate(group):
+                if (idx + off) not in fenced and HEADING_RE.match(l):
+                    if cur:
+                        split_groups.append(cur)
+                        cur = []
+                    split_groups.append([l])
+                else:
+                    cur.append(l)
+            if cur:
+                split_groups.append(cur)
+            idx += len(group)
+        groups = split_groups
 
         # groups 와 lines 의 대응을 위해 줄 인덱스를 함께 센다.
         out_lines = []
@@ -8578,7 +8821,11 @@ class SelectionTransform:
                 continue
             first = idx
             idx += len(group)
-            if any(k in fenced for k in range(first, idx)) or keep_as_is(group):
+            if (first not in fenced and len(group) == 1 and HEADING_RE.match(group[0])):
+                out_lines.extend(group)
+                continue
+            if (any(k in fenced or k in in_list_env for k in range(first, idx))
+                    or keep_as_is(group)):
                 out_lines.extend(group)
                 continue
             is_quote = all(QUOTE_RE.match(l) for l in group)
