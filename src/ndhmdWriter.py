@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.19.2"
+__version__ = "0.19.3"
 
 from contextlib import contextmanager
 
@@ -2103,7 +2103,15 @@ class Editor(QPlainTextEdit):
         """
         fm = QFontMetricsF(self.font())
         ch = fm.horizontalAdvance("0")
-        avail = self.viewport().width()
+        # 세로 스크롤바가 나타나고 사라지는 것과 무관하게 같은 값이 나와야
+        # 한다. viewport().width() 를 쓰면 스크롤바가 뜰 때 10px 줄어 여백이
+        # 5px 바뀌고, 여백이 바뀌면 문서 높이가 바뀌어 스크롤바가 다시
+        # 사라지는 되먹임이 생긴다(문서 높이가 창 높이 언저리일 때 — 접힌
+        # 프런트매터에서 관찰됨). 그래서 스크롤바 자리를 늘 뺀 폭을 쓴다.
+        avail = (self.contentsRect().width()
+                 - self.viewportMargins().left() - self.viewportMargins().right()
+                 - self.verticalScrollBar().sizeHint().width())
+        avail = max(avail, 1)
         if self._focus:
             # 한글 음절 한 글자의 폭을 단위로 쓴다 — 한글 원고에서 "한 줄에
             # 몇 자"가 곧 눈에 보이는 폭이기 때문이다.
