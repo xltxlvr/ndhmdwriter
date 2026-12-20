@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.18.0"
+__version__ = "0.18.1"
 
 from contextlib import contextmanager
 
@@ -20217,6 +20217,13 @@ class MainWindow(QMainWindow):
         self.resize(1200, 820)
         self._restore_panes()
         self._apply_theme(self.prefs.resolved_theme())
+        # 실행 중에 운영체제가 밝게↔어둡게로 바뀌면 "시스템을 따름" 테마도 따라 바꾼다.
+        # 안 그러면 Qt 의 기본 색(자리표시 글자 등)만 어두운 쪽으로 바뀌고 앱의 테마는
+        # 밝은 채로 남아, 밝은 카드 위에 밝은 글자가 얹혀 읽히지 않는다.
+        try:
+            QGuiApplication.styleHints().colorSchemeChanged.connect(self._on_os_scheme_changed)
+        except AttributeError:        # Qt 6.5 미만 — 신호가 없다
+            pass
         self.refresh_drawer()
         self.wing.setVisible(self._act_wing.isChecked())
         self.toc.setVisible(self._act_toc.isChecked())
@@ -27521,6 +27528,12 @@ class MainWindow(QMainWindow):
 
     def toggle_theme(self):
         self._apply_theme(DARK if self._theme is LIGHT else LIGHT)
+
+    def _on_os_scheme_changed(self, *_):
+        if self.prefs.theme() in THEMES:
+            return                     # 사용자가 테마를 직접 골랐다 — 따라가지 않는다
+        # 신호 직후에는 Qt 의 팔레트가 아직 덜 바뀌어 있을 수 있어 잠깐 뒤에 적용한다.
+        QTimer.singleShot(150, lambda: self._apply_theme(self.prefs.resolved_theme()))
 
     def _apply_theme(self, theme: Theme):
         self._theme = theme

@@ -1,6 +1,6 @@
 ---
 title: ndhmdWriter 사용자 설명서 (참조편) — 초고
-author: ndhmdWriter 0.18.0 기준
+author: ndhmdWriter 0.18.1 기준
 toplevel: chapter
 setup: [articlelike.nmd,defaultnoto.nmd]
 classoption+: chapter
@@ -1736,7 +1736,7 @@ PDF 뷰어에서 `Ctrl`+클릭(뷰어마다 다름)을 하면 이 앱이 열리�
   미리보기에서 원격 그림 자동으로 가져오기 & 꺼짐 & \ref{sec:preview-image}절의 이유로 기본 꺼짐 \\
   커서가 수식·그림·표 위에 머물면 미리보기 자동으로 열기 & 꺼짐 & \ref{sec:preview}절 \\
   머무는 시간 & 1.5 초 & 0.5\~{}3.0. 위 항목이 꺼지면 비활성 \\
-  테마 & 시스템을 따름 & 시스템을 따름 / 밝게 / 어둡게 / 고대비(순백) / 빨강 / 노랑 / 초록 / 파랑. "시스템을 따름"은 운영체제 색 구성표를 보고 밝게/어둡게를 고르며 Qt 6.5 미만에서는 밝게로 물러난다 \\
+  테마 & 시스템을 따름 & 시스템을 따름 / 밝게 / 어둡게 / 고대비(순백) / 빨강 / 노랑 / 초록 / 파랑. "시스템을 따름"은 운영체제 색 구성표를 보고 밝게/어둡게를 고르며, **앱을 쓰는 중에 운영체제가 바뀌어도 따라 바뀐다**(0.18.1). Qt 6.5 미만에서는 밝게로 물러나고 따라가지도 않는다. 테마를 직접 골랐으면 운영체제가 바뀌어도 그대로다 \\
   PDF 뷰어 역방향 검색 & — & \texttt{지금 등록} 버튼(\ref{sec:inverse}절) \\
   PDF 뷰어 기본 앱 & — & \texttt{감지된 뷰어로 등록} 버튼(\ref{sec:inverse}절) \\
   컴파일러 & ksruncltex / xelatex & 백엔드 콤보(\texttt{ksruncltex} \texttt{latexmk})와 엔진 콤보(\texttt{xelatex} \texttt{lualatex} \texttt{pdflatex}). 수식 미리보기는 이 설정과 무관하게 xelatex 고정 \\
