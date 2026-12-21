@@ -1,6 +1,6 @@
 ---
 title: ndhmdWriter 사용자 설명서 (참조편) — 초고
-author: ndhmdWriter 0.20.2 기준
+author: ndhmdWriter 0.20.4 기준
 toplevel: chapter
 setup: [articlelike.nmd,defaultnoto.nmd]
 classoption+: chapter
@@ -256,6 +256,7 @@ compileoption: --lualatex --missingchar
 **한계**
 
 - 변환기가 표준 오류로만 내는 경고를 결과 창이 한 줄씩 가려 보이는데, 줄 앞머리(`경고`·`주의`·`미해석 수식 명령`)로 알아본다. 변환기가 형식을 바꾸면 "확인할 것"에서 빠질 수 있으나 전체 기록에는 남는다.
+- 변환 중 진행 창에 경과 시간과 변환기의 마지막 출력 줄이 보인다. 그림 변환(Inkscape·ImageMagick)이 오래 걸리거나 멈추면 `취소`하면 된다. 취소해도 원고가 만들어져 있으면 결과 창으로 안내하는데, 이때는 일부 내용이 빠졌을 수 있다. 변환기가 결과 보고를 낸 뒤에도 10초 넘게 끝나지 않으면 자동으로 마무리한다.
 - 옛 `.hwp`(바이너리) 문서는 읽지 못한다. 한글에서 hwpx로 저장해야 한다.
 - 변환기가 .py이면 이 앱을 돌리는 파이썬으로 실행한다. 패키징한 앱에서는 `PATH`에 변환기 실행 파일이 있어야 한다.
 

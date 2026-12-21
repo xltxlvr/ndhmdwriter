@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.20.2"
+__version__ = "0.20.4"
 
 from contextlib import contextmanager
 
@@ -20978,6 +20978,14 @@ class MainWindow(QMainWindow):
         self._hwpx_prog = None
         self._hwpx_cancelled = False
         self._hwpx_place = "sub"
+        self._hwpx_buf = b""
+        self._hwpx_report_at = None
+        self._hwpx_forced = False
+        self._hwpx_timer = None
+        self._hwpx_ctx = None
+        self._hwpx_log = None
+        self._hwpx_off = 0
+        self._hwpx_cancel_at = None
         self._last_typst = None
         self._thebib_proc = None
         self._lint_proc = None
@@ -25183,7 +25191,11 @@ class MainWindow(QMainWindow):
         self._start_hwpx(hwpx, dlg.output_path(), dlg.command_args())
 
     def _start_hwpx(self, hwpx: Path, md: Path, args: list):
+        """변환기를 띄운다. QProcess 의 파이프 대신 subprocess.Popen + 로그 파일을 쓴다: 변환기가 부른
+        하위 프로그램(Inkscape·magick)이 파이프를 붙들어도 '프로세스가 끝났는지'는 파이프와 상관없이
+        poll() 로 알 수 있고, 출력은 파일에서 읽는다."""
         from PySide6.QtWidgets import QProgressDialog
+        import tempfile
         cmd = self.hwpx_tool.command(args)
         if cmd is None:
             return
@@ -25192,18 +25204,43 @@ class MainWindow(QMainWindow):
         except OSError as e:
             QMessageBox.warning(self, "hwpx 들여오기", f"저장 폴더를 만들지 못했습니다: {e}")
             return
-        proc = QProcess(self)
-        proc.setWorkingDirectory(str(md.parent))
-        proc.setProcessChannelMode(QProcess.MergedChannels)       # 경고·통계는 표준 오류로만 나온다
-        env = QProcessEnvironment.systemEnvironment()
-        env.insert("PYTHONUTF8", "1")
-        env.insert("PYTHONIOENCODING", "utf-8")
-        proc.setProcessEnvironment(env)
-        t0 = time.time()
-        proc.finished.connect(lambda code, stt, p=proc, h=hwpx, m=md, t=t0: self._hwpx_finished(p, h, m, t))
-        proc.errorOccurred.connect(lambda e, p=proc: self._hwpx_failed(p, e))
+        env = os.environ.copy()
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        for k in [k for k in env if k.startswith("_PYI_") or k == "_MEIPASS2"]:
+            del env[k]                                    # PyInstaller 로 묶은 앱이 물려주는 값이 변환기(역시 묶음)를 헷갈리게 하지 않도록
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        fd, logp = tempfile.mkstemp(prefix="hwpx2ndhmd-", suffix=".log")
+        kw = dict(cwd=str(md.parent), stdin=subprocess.DEVNULL, stdout=fd, stderr=subprocess.STDOUT, env=env)
+        if os.name == "nt":
+            kw["creationflags"] = 0x08000000              # CREATE_NO_WINDOW
+        else:
+            kw["start_new_session"] = True                # 취소할 때 하위 프로세스까지 한 묶음으로 끝내려고
+        try:
+            proc = subprocess.Popen(cmd, **kw)
+        except OSError as e:
+            os.close(fd)
+            try:
+                os.unlink(logp)
+            except OSError:
+                pass
+            QMessageBox.warning(self, "실행 실패", _T("hwpx2ndhmd 를 실행하지 못했습니다.") + f"\n{e}")
+            return
+        os.close(fd)
         self._hwpx_proc = proc
+        self._hwpx_log = logp
+        self._hwpx_off = 0
+        self._hwpx_ctx = (hwpx, md, time.time())
         self._hwpx_cancelled = False
+        self._hwpx_cancel_at = None
+        self._hwpx_forced = False
+        self._hwpx_buf = b""
+        self._hwpx_report_at = None
+        self._hwpx_name = hwpx.name
+        self._hwpx_timer = QTimer(self)
+        self._hwpx_timer.setInterval(300)
+        self._hwpx_timer.timeout.connect(self._hwpx_tick)
+        self._hwpx_timer.start()
         prog = QProgressDialog(_T(f"{hwpx.name} 변환 중…"), _T("취소"), 0, 0, self)
         prog.setWindowTitle("hwpx 들여오기")
         prog.setWindowModality(Qt.WindowModal)
@@ -25211,26 +25248,80 @@ class MainWindow(QMainWindow):
         prog.canceled.connect(self._hwpx_cancel)
         self._hwpx_prog = prog
         self.statusBar().showMessage(f"{hwpx.name} → ndhmd 변환 중…")
-        proc.start(cmd[0], cmd[1:])
+
+    HWPX_LINGER_SECONDS = 10
+
+    @staticmethod
+    def _kill_process_tree(proc):
+        """변환기와 그 하위 프로세스(Inkscape·magick)를 함께 끝낸다."""
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                               capture_output=True, timeout=10, creationflags=0x08000000)
+            else:
+                os.killpg(proc.pid, 9)
+        except Exception:
+            pass
+        try:
+            proc.kill()
+        except Exception:
+            pass
+
+    def _hwpx_read_log(self):
+        try:
+            with open(self._hwpx_log, "rb") as f:
+                f.seek(self._hwpx_off)
+                chunk = f.read()
+        except OSError:
+            return
+        if chunk:
+            self._hwpx_off += len(chunk)
+            self._hwpx_buf += chunk
+            if self._hwpx_report_at is None and "통계:".encode("utf-8") in self._hwpx_buf:
+                self._hwpx_report_at = time.time()        # 변환기는 마지막에 통계를 낸다
+
+    def _hwpx_tick(self):
+        """0.3초마다: 출력 읽기 → 끝났는지 확인 → 진행 창에 마지막 줄과 경과 시간 보이기."""
+        proc = self._hwpx_proc
+        if proc is None:
+            return
+        self._hwpx_read_log()
+        rc = proc.poll()
+        now = time.time()
+        if rc is None and self._hwpx_cancelled and self._hwpx_cancel_at and now - self._hwpx_cancel_at > 3:
+            rc = -9                                       # 끝내라고 했는데 3초가 지나도 안 죽으면 기다리지 않는다
+        if rc is None and (self._hwpx_report_at is not None and not self._hwpx_cancelled
+                           and now - self._hwpx_report_at > self.HWPX_LINGER_SECONDS):
+            self._hwpx_forced = True
+            self._kill_process_tree(proc)
+            rc = -9
+        if rc is not None:
+            self._hwpx_finished(rc)
+            return
+        if self._hwpx_prog is not None:
+            lines = [x for x in decode_subprocess_output(self._hwpx_buf[-4000:]).splitlines() if x.strip()]
+            t0 = self._hwpx_ctx[2]
+            txt = _T(f"{self._hwpx_name} 변환 중…") + f" ({int(now - t0)}s)"
+            if lines:
+                txt += "\n" + lines[-1][:120]
+            self._hwpx_prog.setLabelText(txt)
 
     def _hwpx_cancel(self):
-        if self._hwpx_proc is not None:
+        if self._hwpx_proc is not None and not self._hwpx_cancelled:
             self._hwpx_cancelled = True
-            self._hwpx_proc.kill()
+            self._hwpx_cancel_at = time.time()
+            self._kill_process_tree(self._hwpx_proc)
 
     def _hwpx_close_progress(self):
+        if self._hwpx_timer is not None:
+            self._hwpx_timer.stop()
+            self._hwpx_timer.deleteLater()
+            self._hwpx_timer = None
         prog, self._hwpx_prog = self._hwpx_prog, None
         if prog is not None:
             prog.blockSignals(True)         # close() 가 canceled 를 내보내 프로세스를 죽이지 않게
             prog.close()
             prog.deleteLater()
-
-    def _hwpx_failed(self, proc, err):
-        if proc is not self._hwpx_proc or err != QProcess.FailedToStart:
-            return
-        self._hwpx_proc = None
-        self._hwpx_close_progress()
-        QMessageBox.warning(self, "실행 실패", "hwpx2ndhmd 를 실행하지 못했습니다.")
 
     @staticmethod
     def _hwpx_made_files(folder: Path, since: float) -> list:
@@ -25255,16 +25346,29 @@ class MainWindow(QMainWindow):
             pass
         return top + [f"{d}/ — {n}개" for d, n in sorted(sub.items())]
 
-    def _hwpx_finished(self, proc, hwpx: Path, md: Path, t0: float):
-        if proc is not self._hwpx_proc:
+    def _hwpx_finished(self, rc: int):
+        proc = self._hwpx_proc
+        if proc is None:
             return
+        hwpx, md, t0 = self._hwpx_ctx
         self._hwpx_proc = None
         self._hwpx_close_progress()
-        raw = decode_subprocess_output(bytes(proc.readAllStandardOutput())).strip()
-        if self._hwpx_cancelled:
+        self._hwpx_read_log()
+        try:
+            os.unlink(self._hwpx_log)
+        except OSError:
+            pass
+        raw = decode_subprocess_output(self._hwpx_buf).strip()
+        made_now = False
+        try:
+            made_now = md.exists() and md.stat().st_mtime >= t0 - 2
+        except OSError:
+            pass
+        forced = self._hwpx_forced and made_now          # 통계를 낸 뒤 매달려 있어 우리가 끝낸 경우
+        if self._hwpx_cancelled and not made_now:
             self.statusBar().showMessage("hwpx 들여오기를 취소했습니다.", 5000)
             return
-        if proc.exitStatus() != QProcess.NormalExit or proc.exitCode() != 0 or not md.exists():
+        if not self._hwpx_cancelled and not forced and (rc != 0 or not md.exists()):
             ConsoleOutputDialog(self, "hwpx 들여오기 실패", raw or "출력이 없습니다.").show()
             self.statusBar().showMessage("hwpx 들여오기 실패", 5000)
             return
@@ -25274,11 +25378,15 @@ class MainWindow(QMainWindow):
             f"{hwpx.name} 들여오기 완료 — {md.name} (확인할 것 {n}건)" if n
             else f"{hwpx.name} 들여오기 완료 — {md.name}", 8000)
         note, can_open = "", True
+        if self._hwpx_cancelled:
+            note = _T("변환이 끝나기 전에 중단했습니다. 원고는 만들어져 있지만 일부 내용이 빠졌을 수 있습니다.")
+        elif forced:
+            note = _T("변환기가 결과를 낸 뒤에도 끝나지 않아 마무리했습니다(하위 프로그램이 매달린 것으로 보입니다).")
         if self._hwpx_place == "move" and md.parent.resolve() != self.workspace.root.resolve():
             self.switch_workspace(md.parent)          # 저장하지 않은 편집은 여기서 묻는다
             if self.workspace.root.resolve() != md.parent.resolve():
                 can_open = False                      # 사용자가 취소 → 작업공간은 그대로
-                note = _T("작업공간을 옮기지 않았습니다. 만든 원고는 아래 폴더에 있습니다: ") + str(md.parent)
+                note = (note + "\n" if note else "") + _T("작업공간을 옮기지 않았습니다. 만든 원고는 아래 폴더에 있습니다: ") + str(md.parent)
         else:
             self.refresh_drawer()
         dlg = HwpxResultDialog(self, md, report, self._hwpx_made_files(md.parent, t0), note, can_open)
@@ -26502,6 +26610,9 @@ class MainWindow(QMainWindow):
         if not self.confirm_discard_all("앱 종료"):
             event.ignore()
             return
+        if self._hwpx_proc is not None:     # 변환 중이면 변환기와 하위 프로그램을 남기지 않는다
+            self._hwpx_cancelled = True
+            self._kill_process_tree(self._hwpx_proc)
         if self._focus_on:
             self.set_focus_mode(False)      # 숨겨 둔 칸 폭이 설정으로 저장되지 않게
         # 열려 있는 AI 도우미 창은 먼저 닫아 실행 중인 외부 도구(claude·codex·agy)를 중단한다.
@@ -30408,6 +30519,8 @@ _EN = {
     'CJK 낫표(『』 「」)': 'CJK corner brackets (『』 「」)',
     '프랑스식 기메(«» ‹›)': 'French guillemets («» ‹›)',
     '작업공간 전환': 'Switch workspace',
+    '변환이 끝나기 전에 중단했습니다. 원고는 만들어져 있지만 일부 내용이 빠졌을 수 있습니다.': 'Stopped before the conversion finished. The manuscript exists, but some content may be missing.',
+    '변환기가 결과를 낸 뒤에도 끝나지 않아 마무리했습니다(하위 프로그램이 매달린 것으로 보입니다).': 'The converter did not exit after reporting its result, so the import was wrapped up (a helper program seems to be stuck).',
     '저장 위치': 'Save location',
     '현재 작업공간 바로 아래에 저장': 'Save directly in the current workspace',
     '작업공간 안의 하위 폴더에 저장 (작업공간은 그대로)': 'Save in a subfolder of the workspace (keep the workspace)',
