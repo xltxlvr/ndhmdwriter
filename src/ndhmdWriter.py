@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.19.3"
+__version__ = "0.20.2"
 
 from contextlib import contextmanager
 
@@ -6797,6 +6797,83 @@ class Ndhmd2typstTool(Ndhmd2htmlTool):
 
     SETTING = "tool/ndhmd2typst"
     NAMES = ("ndhmd2typst", "ndhmd2typst.py")
+
+
+class Hwpx2ndhmdTool(Ndhmd2htmlTool):
+    """hwpx2ndhmd(한글 hwpx → ndhmd 변환기) 를 찾는 객체. 찾는 순서는 ndhmd2html 과 같다."""
+
+    SETTING = "tool/hwpx2ndhmd"
+    NAMES = ("hwpx2ndhmd", "hwpx2ndhmd.py")
+
+
+def hwpx_detect_inkscape() -> str:
+    """hwpx2ndhmd 가 WMF·EMF 를 바꿀 때 찾는 것과 같은 순서로 Inkscape 를 찾는다. 없으면 ''."""
+    found = shutil.which("inkscape")
+    if found:
+        return found
+    for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
+        if base:
+            for n in ("inkscape.com", "inkscape.exe"):
+                cand = os.path.join(base, "Inkscape", "bin", n)
+                if os.path.isfile(cand):
+                    return cand
+    return ""
+
+
+def hwpx_detect_magick() -> str:
+    """ImageMagick 7 의 magick 을 찾는다(convert 는 Windows 의 다른 프로그램과 겹쳐 쓰지 않는다). 없으면 ''."""
+    found = shutil.which("magick")
+    if found:
+        return found
+    for base in (os.environ.get("ProgramFiles"), os.environ.get("ProgramFiles(x86)")):
+        if base:
+            hits = sorted(glob.glob(os.path.join(base, "ImageMagick*", "magick.exe")), reverse=True)
+            if hits:
+                return hits[0]
+    return ""
+
+
+#: hwpx2ndhmd 의 `통계:` 줄 키 → 화면에 보일 이름(순서대로 보인다)
+HWPX_STAT_LABELS = (
+    ("eq", "수식"), ("display", "디스플레이 수식"), ("pic", "그림"), ("img_saved", "저장한 그림"),
+    ("tbl_ok", "마크다운 표"), ("tbl_grid", "grid 표"), ("tbl_tblr", "tabularray 표"),
+    ("tbl_text", "글만 남긴 표"), ("footnote", "각주"), ("endnote", "미주"),
+    ("h_style", "제목(개요 스타일)"), ("h_name", "제목(스타일 이름)"), ("h_auto", "제목(추정)"),
+    ("numbered", "자동 번호 문단"), ("shape", "도형·글상자"),
+)
+
+#: 이 줄들은 "확인할 것"으로 따로 모아 보인다
+HWPX_WARN_PREFIXES = ("경고", "주의", "미해석 수식 명령")
+
+
+def hwpx_parse_report(raw: str) -> dict:
+    """hwpx2ndhmd 가 표준 오류로 낸 보고(-o 를 주면 늘 나온다)를 나눈다.
+    -> {"stats": {키: 수}, "warnings": [글], "files": [글], "log": 전체}
+    표준 출력 형식은 변환기 쪽이 정하므로 못 읽으면 그 부분만 비운다(전체 기록은 늘 남는다)."""
+    import ast
+    stats, warns, files = {}, [], []
+    for line in raw.splitlines():
+        t = line.strip()
+        if t.startswith("통계:"):
+            try:
+                v = ast.literal_eval(t[3:].strip())
+                if isinstance(v, dict):
+                    stats = {str(k): int(n) for k, n in v.items() if isinstance(n, int)}
+            except (ValueError, SyntaxError):
+                pass
+        elif t.startswith(HWPX_WARN_PREFIXES):
+            warns.append(t)
+        elif t.startswith(("환경 대응표:", "서체 보고서:", "쪽 설정 기록:")):
+            files.append(t)
+    # 변환기가 경고를 내지 않아도 손으로 봐야 하는 것들 — 통계에서 뽑는다
+    if stats.get("tbl_ph"):
+        warns.append(_T(f"변환하지 못한 표 {stats['tbl_ph']}개: 원고에 <!-- TABLE … --> 자리 표시가 있습니다."))
+    if stats.get("img_metafile"):
+        warns.append(_T(f"WMF·EMF 그림 {stats['img_metafile']}개: 삽입 명령을 주석으로 막아 두었습니다. "
+                        "Inkscape 나 ImageMagick 이 있으면 PNG·PDF 로 바뀝니다."))
+    if stats.get("ole") and not any("OLE" in w for w in warns):
+        warns.append(_T(f"OLE 개체 {stats['ole']}개는 변환하지 못했습니다(자리만 주석으로 남김)."))
+    return {"stats": stats, "warnings": warns, "files": files, "log": raw}
 
 
 def split_cli_args(text: str) -> list:
@@ -19777,6 +19854,583 @@ class HtmlConvertDialog(QDialog):
         super().done(r)
 
 
+class HwpxImportDialog(QDialog):
+    """hwpx 문서를 ndhmd 원고로 바꾸기 전에 옵션을 고르는 창.
+
+    hwpx2ndhmd 의 옵션은 수십 개라, 자주 만지는 것만 첫 탭에 두고 나머지는 탭 뒤로 보낸다.
+    창이 만드는 명령은 아래 한 줄에 그대로 보인다(직접 쓰는 옵션은 고급 탭 맨 아래).
+    마지막으로 쓴 값은 QSettings(hwpx/…)에 남는다.
+    """
+
+    DEFAULTS = dict(
+        headings="auto", table="auto", footnote="ref", endnote="ref", marks=True, linebreaks=False,
+        envinput=True, display=True, dstyle="brackets", preamble=True,
+        imgdir="images", imgsize="auto", imgmax=0.75, imgwidth=r"0.75\linewidth", crop=True,
+        metafmt="pdf", inkscape="", no_inkscape=False, magick="", no_magick=False,
+        geo="none", layout=False, custompkg="", sans="", stylemap="", extra="")
+
+    def __init__(self, window: "MainWindow", hwpx: Path, out_dir: Path):
+        super().__init__(window)
+        self._win = window
+        self._hwpx = hwpx
+        self._runner = None
+        self._st = window._settings
+        self.setWindowTitle("hwpx 들여오기")
+        self.resize(720, 560)
+        lay = QVBoxLayout(self)
+        head = QLabel(f"<b>{_html.escape(hwpx.name)}</b>")
+        head.setToolTip(str(hwpx))
+        lay.addWidget(head)
+        self.tabs = QTabWidget()
+        lay.addWidget(self.tabs, 1)
+        self._build_basic(out_dir)
+        self._build_picture()
+        self._build_advanced()
+
+        lay.addWidget(QLabel("실행할 명령"))
+        self.preview = QPlainTextEdit()
+        self.preview.setReadOnly(True)
+        self.preview.setMaximumHeight(64)
+        mono = QFont("monospace")
+        mono.setStyleHint(QFont.Monospace)
+        self.preview.setFont(mono)
+        lay.addWidget(self.preview)
+
+        row = QHBoxLayout()
+        self.btn_help = QPushButton("옵션 도움말 (--help)")
+        self.btn_help.clicked.connect(self._show_help)
+        row.addWidget(self.btn_help)
+        btn_reset = QPushButton("기본값으로")
+        btn_reset.clicked.connect(self._reset)
+        row.addWidget(btn_reset)
+        row.addStretch(1)
+        box = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        box.button(QDialogButtonBox.Ok).setText("변환")
+        box.accepted.connect(self._accept)
+        box.rejected.connect(self.reject)
+        row.addWidget(box)
+        lay.addLayout(row)
+
+        self._load()
+        self._wire()
+        self._sync_enabled()
+        self._refresh()
+
+    # -- 화면 구성 ------------------------------------------------------------
+
+    @staticmethod
+    def _combo(items):
+        c = QComboBox()
+        for label, data in items:
+            c.addItem(label, data)
+        return c
+
+    @staticmethod
+    def _path_row(edit, button):
+        w = QWidget()
+        h = QHBoxLayout(w)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.addWidget(edit, 1)
+        h.addWidget(button)
+        return w
+
+    def _build_basic(self, out_dir: Path):
+        page = QWidget()
+        f = QFormLayout(page)
+        # 저장 위치: 작업공간 기능은 작업공간 안의 파일만 다루므로, 어디에 둘지를 고르게 한다.
+        root = self._win.workspace.root
+        self._dirs = {"here": str(root), "sub": str(out_dir), "move": str(out_dir)}
+        self._place = "sub"
+        self.rb_place = {
+            "here": QRadioButton("현재 작업공간 바로 아래에 저장"),
+            "sub": QRadioButton("작업공간 안의 하위 폴더에 저장 (작업공간은 그대로)"),
+            "move": QRadioButton("새 폴더에 저장하고, 작업공간을 그 폴더로 옮김")}
+        self.grp_place = QButtonGroup(self)
+        pbox = QWidget()
+        pl = QVBoxLayout(pbox)
+        pl.setContentsMargins(0, 0, 0, 0)
+        for k, rb in self.rb_place.items():
+            self.grp_place.addButton(rb)
+            pl.addWidget(rb)
+        f.addRow("저장 위치", pbox)
+        self.ed_dir = QLineEdit(str(out_dir))
+        self.btn_dir = QPushButton("찾아보기…")
+        self.btn_dir.clicked.connect(self._pick_dir)
+        f.addRow("저장 폴더", self._path_row(self.ed_dir, self.btn_dir))
+        self.ed_name = QLineEdit(self._hwpx.stem + ".md")
+        f.addRow("원고 이름", self.ed_name)
+        self.lb_place = QLabel()
+        self.lb_place.setWordWrap(True)
+        f.addRow("", self.lb_place)
+        self.cb_headings = self._combo([
+            ("자동 — 개요 스타일, 없으면 번호 머리표로 추정", "auto"),
+            ("개요 스타일만", "style"), ("제목을 만들지 않음", "none")])
+        f.addRow("제목", self.cb_headings)
+        self.cb_table = self._combo([
+            ("자동 — 단순한 표는 마크다운 표, 어려우면 tabularray", "auto"),
+            ("마크다운 표만 (병합·그림이 있으면 자리 표시)", "pipe"),
+            ("병합 표도 grid 표로", "grid"),
+            ("모두 tabularray 원문으로", "tblr"),
+            ("표를 바꾸지 않고 칸 속 글만 남김", "none")])
+        f.addRow("표", self.cb_table)
+        self.cb_footnote = self._combo([
+            ("[^1] 각주로 (문단 바로 뒤에 정의)", "ref"), ("문장 속 ^[…] 로", "inline"),
+            ("버림", "drop"), ("표지 없이 문서 끝에 평문단으로 모음", "atend")])
+        f.addRow("각주", self.cb_footnote)
+        self.cb_endnote = self._combo([
+            ("[^en1]{end} 미주로", "ref"), ("문서 끝 별면에 모음", "collect"), ("버림", "drop")])
+        f.addRow("미주", self.cb_endnote)
+        self.ck_marks = QCheckBox("글자 서식 옮기기 (굵게·기울임·취소선·밑줄·강조점·산세리프)")
+        f.addRow("", self.ck_marks)
+        self.ck_linebreaks = QCheckBox("한글의 강제 줄바꿈(Shift+Enter)을 줄바꿈으로 남김")
+        f.addRow("", self.ck_linebreaks)
+        self.ck_envinput = QCheckBox("문단 스타일 → 환경 정의 파일(.envs.tex)을 원고 머리에서 불러오기")
+        f.addRow("", self.ck_envinput)
+        self.cb_geo = self._combo([
+            ("넣지 않음", "none"), ("oblivoir — fapapersize 로 용지·여백 지정", "oblivoir"),
+            ("geometry — geometry 패키지로 용지·여백 지정", "geometry")])
+        f.addRow("용지·여백 (--geo)", self.cb_geo)
+        self.tabs.addTab(page, "기본 옵션")
+
+    def _build_picture(self):
+        page = QWidget()
+        f = QFormLayout(page)
+        self.ed_imgdir = QLineEdit()
+        self.ed_imgdir.setPlaceholderText("비우면 원고와 같은 폴더")
+        f.addRow("그림 폴더", self.ed_imgdir)
+        self.cb_imgsize = self._combo([
+            ("문서에 적힌 크기를 본문 너비의 비율로", "auto"), ("모두 같은 폭으로", "fixed")])
+        f.addRow("그림 크기", self.cb_imgsize)
+        self.sp_imgmax = QDoubleSpinBox()
+        self.sp_imgmax.setRange(0.1, 1.0)
+        self.sp_imgmax.setSingleStep(0.05)
+        self.sp_imgmax.setDecimals(2)
+        f.addRow("폭 상한 (본문 너비 대비)", self.sp_imgmax)
+        self.ed_imgwidth = QLineEdit()
+        f.addRow("같은 폭", self.ed_imgwidth)
+        self.ck_crop = QCheckBox("문서의 그림 잘라내기를 반영")
+        f.addRow("", self.ck_crop)
+        self.cb_metafmt = self._combo([
+            ("PDF — 벡터 그대로 (잘라낸 그림은 PNG)", "pdf"), ("PNG", "png")])
+        f.addRow("WMF·EMF 변환 형식", self.cb_metafmt)
+        self.ed_inkscape = QLineEdit()
+        b1 = QPushButton("찾아보기…")
+        b1.clicked.connect(lambda: self._pick_exe(self.ed_inkscape, "Inkscape 위치"))
+        f.addRow("Inkscape", self._path_row(self.ed_inkscape, b1))
+        self.lb_inkscape = QLabel()
+        self.lb_inkscape.setWordWrap(True)
+        f.addRow("", self.lb_inkscape)
+        self.ck_no_inkscape = QCheckBox("Inkscape 를 쓰지 않음")
+        f.addRow("", self.ck_no_inkscape)
+        self.ed_magick = QLineEdit()
+        b2 = QPushButton("찾아보기…")
+        b2.clicked.connect(lambda: self._pick_exe(self.ed_magick, "ImageMagick(magick) 위치"))
+        f.addRow("ImageMagick", self._path_row(self.ed_magick, b2))
+        self.lb_magick = QLabel()
+        self.lb_magick.setWordWrap(True)
+        f.addRow("", self.lb_magick)
+        self.ck_no_magick = QCheckBox("ImageMagick 을 쓰지 않음")
+        f.addRow("", self.ck_no_magick)
+        tip = QLabel("한글의 WMF·EMF 그림은 TeX 이 읽지 못해 PNG·PDF 로 바꿔야 합니다. "
+                     "경로를 비워 두면 PATH 와 설치 위치에서 찾고, 어느 쪽도 없으면 그림 자리만 주석으로 남습니다.")
+        tip.setWordWrap(True)
+        f.addRow("", tip)
+        self.tabs.addTab(page, "그림·도구")
+
+    def _build_advanced(self):
+        page = QWidget()
+        f = QFormLayout(page)
+        self.ck_layout = QCheckBox("쪽 설정(용지·여백·단·머리말·쪽 번호 등)을 .layout.json 에 기록 (참고용)")
+        f.addRow("", self.ck_layout)
+        self.ck_display = QCheckBox("수식만 있는 줄을 디스플레이 수식으로 추정")
+        f.addRow("수식", self.ck_display)
+        self.cb_dstyle = self._combo([("\\[ … \\]", "brackets"), ("$$ … $$", "dollars")])
+        f.addRow("디스플레이 수식 표기", self.cb_dstyle)
+        self.ck_preamble = QCheckBox("수식이 있으면 front matter 에 amsmath·amssymb 를 불러옴")
+        f.addRow("", self.ck_preamble)
+        self.ed_custompkg = QLineEdit()
+        self.ed_custompkg.setPlaceholderText("예: esint,mystyle")
+        f.addRow("추가 패키지", self.ed_custompkg)
+        self.ed_sans = QLineEdit()
+        self.ed_sans.setPlaceholderText("예: 나눔고딕,Pretendard")
+        f.addRow("산세리프로 볼 서체 이름", self.ed_sans)
+        self.ed_stylemap = QLineEdit()
+        b = QPushButton("찾아보기…")
+        b.clicked.connect(self._pick_stylemap)
+        f.addRow("스타일→환경 JSON", self._path_row(self.ed_stylemap, b))
+        self.ed_extra = QLineEdit()
+        mono = QFont("monospace")
+        mono.setStyleHint(QFont.Monospace)
+        self.ed_extra.setFont(mono)
+        self.ed_extra.setPlaceholderText("예: --long-table 0 --heading-threshold 4")
+        f.addRow("직접 쓰는 옵션", self.ed_extra)
+        tool = self._win.hwpx_tool.path()
+        self.lb_tool = QLabel(str(tool) if tool else "찾지 못했습니다")
+        self.lb_tool.setWordWrap(True)
+        b3 = QPushButton("위치 바꾸기…")
+        b3.clicked.connect(self._pick_tool)
+        f.addRow("hwpx2ndhmd 위치", self._path_row_label(self.lb_tool, b3))
+        self.tabs.addTab(page, "고급 옵션")
+
+    @staticmethod
+    def _path_row_label(label, button):
+        w = QWidget()
+        h = QHBoxLayout(w)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.addWidget(label, 1)
+        h.addWidget(button)
+        return w
+
+    # -- 값 읽고 쓰기 -----------------------------------------------------------
+
+    _KEYS = (
+        ("headings", "cb_headings"), ("table", "cb_table"), ("footnote", "cb_footnote"),
+        ("endnote", "cb_endnote"), ("marks", "ck_marks"), ("linebreaks", "ck_linebreaks"),
+        ("envinput", "ck_envinput"), ("display", "ck_display"), ("dstyle", "cb_dstyle"),
+        ("preamble", "ck_preamble"), ("imgdir", "ed_imgdir"), ("imgsize", "cb_imgsize"),
+        ("imgmax", "sp_imgmax"), ("imgwidth", "ed_imgwidth"), ("crop", "ck_crop"),
+        ("metafmt", "cb_metafmt"), ("inkscape", "ed_inkscape"), ("no_inkscape", "ck_no_inkscape"),
+        ("magick", "ed_magick"), ("no_magick", "ck_no_magick"), ("geo", "cb_geo"),
+        ("layout", "ck_layout"), ("custompkg", "ed_custompkg"), ("sans", "ed_sans"),
+        ("stylemap", "ed_stylemap"), ("extra", "ed_extra"))
+
+    def _get(self, key):
+        w = getattr(self, dict(self._KEYS)[key])
+        if isinstance(w, QComboBox):
+            return w.currentData()
+        if isinstance(w, QCheckBox):
+            return w.isChecked()
+        if isinstance(w, QDoubleSpinBox):
+            return round(w.value(), 2)
+        return w.text().strip()
+
+    def _put(self, key, val):
+        w = getattr(self, dict(self._KEYS)[key])
+        if isinstance(w, QComboBox):
+            i = w.findData(val)
+            w.setCurrentIndex(i if i >= 0 else 0)
+        elif isinstance(w, QCheckBox):
+            w.setChecked(bool(val))
+        elif isinstance(w, QDoubleSpinBox):
+            w.setValue(float(val))
+        else:
+            w.setText(str(val))
+
+    def _load(self):
+        for key, _ in self._KEYS:
+            d = self.DEFAULTS[key]
+            if isinstance(d, bool):
+                v = self._st.value("hwpx/" + key, d, type=bool)
+            elif isinstance(d, float):
+                v = self._st.value("hwpx/" + key, d, type=float)
+            else:
+                v = self._st.value("hwpx/" + key, d, type=str)
+            self._put(key, v)
+        place = self._st.value("hwpx/place", "sub", type=str)
+        self._set_place(place if place in self.rb_place else "sub")
+
+    def _save(self):
+        for key, _ in self._KEYS:
+            self._st.setValue("hwpx/" + key, self._get(key))
+        self._st.setValue("hwpx/place", self._place)
+
+    def _reset(self):
+        for key, _ in self._KEYS:
+            self._put(key, self.DEFAULTS[key])
+        self._set_place("sub")
+
+    # -- 저장 위치 ------------------------------------------------------------
+
+    PLACE_NOTES = {
+        "here": "작업공간의 맨 위 폴더에 원고를 만듭니다. 그림 폴더와 .envs.tex·서체 보고서도 그 자리에 생기므로 "
+                "작업공간이 어수선해질 수 있습니다.",
+        "sub": "작업공간 안의 폴더여야 합니다. 그림·환경 정의(.envs.tex)·서체 보고서도 이 폴더에 생깁니다. "
+               "작업공간은 바뀌지 않지만, 하위 폴더의 원고는 작업공간의 일부 기능(목록·검색 등)에서 불편할 수 있습니다.",
+        "move": "작업공간 밖이어도 됩니다(없으면 만듭니다). 변환이 끝나면 이 폴더를 새 작업공간으로 엽니다. "
+                "지금의 작업공간은 [파일] ▸ 작업공간 이력에서 다시 열 수 있습니다."}
+
+    def place(self) -> str:
+        """'here' 현재 작업공간 바로 아래 · 'sub' 하위 폴더(작업공간 그대로) · 'move' 작업공간을 옮김."""
+        return self._place
+
+    def _set_place(self, place: str):
+        rb = self.rb_place[place]
+        if not rb.isChecked():
+            rb.setChecked(True)
+        self._on_place(place)
+
+    def _on_place(self, place: str):
+        self._place = place
+        here = place == "here"
+        self.ed_dir.blockSignals(True)
+        self.ed_dir.setText(self._dirs[place])
+        self.ed_dir.blockSignals(False)
+        self.ed_dir.setReadOnly(here)
+        self.btn_dir.setEnabled(not here)
+        self.lb_place.setText(_T(self.PLACE_NOTES[place]))
+        self._refresh()
+
+    def _on_dir_edited(self, text):
+        if self._place != "here":
+            self._dirs[self._place] = text
+
+    def _wire(self):
+        for _, name in self._KEYS:
+            w = getattr(self, name)
+            for sig in ("currentIndexChanged", "toggled", "textChanged", "valueChanged"):
+                if hasattr(w, sig):
+                    getattr(w, sig).connect(self._on_change)
+                    break
+        self.ed_dir.textChanged.connect(self._on_dir_edited)
+        self.ed_dir.textChanged.connect(self._on_change)
+        self.ed_name.textChanged.connect(self._on_change)
+        for k, rb in self.rb_place.items():
+            rb.toggled.connect(lambda on, k=k: on and self._on_place(k))
+
+    def _on_change(self, *_):
+        self._sync_enabled()
+        self._refresh()
+
+    def _sync_enabled(self):
+        atend = self._get("footnote") == "atend"
+        self.cb_endnote.setEnabled(not atend)
+        fixed = self._get("imgsize") == "fixed"
+        self.ed_imgwidth.setEnabled(fixed)
+        self.sp_imgmax.setEnabled(not fixed)
+        self.ed_inkscape.setEnabled(not self._get("no_inkscape"))
+        self.ed_magick.setEnabled(not self._get("no_magick"))
+        self.cb_dstyle.setEnabled(self._get("display"))
+        ink = hwpx_detect_inkscape()
+        self.lb_inkscape.setText(f"자동으로 찾음: {ink}" if ink else "자동으로 찾지 못했습니다 (설치하지 않았다면 비워 두세요)")
+        mg = hwpx_detect_magick()
+        self.lb_magick.setText(f"자동으로 찾음: {mg}" if mg else "자동으로 찾지 못했습니다 (설치하지 않았다면 비워 두세요)")
+
+    # -- 명령 만들기 ----------------------------------------------------------
+
+    def output_path(self) -> Path:
+        name = self.ed_name.text().strip() or (self._hwpx.stem + ".md")
+        if not name.lower().endswith(Workspace.SUFFIXES):
+            name += ".md"
+        return Path(self.ed_dir.text().strip() or ".") / name
+
+    def args(self) -> list:
+        """변환기에 줄 옵션(입력 파일 앞). 기본값과 같은 것은 적지 않는다."""
+        g = self._get
+        a = ["-o", str(self.output_path())]
+        if g("headings") != "auto":
+            a += ["--headings", g("headings")]
+        t = g("table")
+        if t == "none":
+            a.append("--no-table-conversion")
+        elif t != "auto":
+            a += ["--table", t]
+        if g("footnote") == "atend":
+            a.append("--notes-at-end")
+        else:
+            if g("footnote") != "ref":
+                a += ["--footnotes", g("footnote")]
+            if g("endnote") != "ref":
+                a += ["--endnotes", g("endnote")]
+        if not g("marks"):
+            a.append("--no-inline-marks")
+        if g("linebreaks"):
+            a.append("--keep-linebreaks")
+        if g("envinput"):
+            a.append("--env-input")
+        if not g("display"):
+            a += ["--display", "none"]
+        elif g("dstyle") != "brackets":
+            a += ["--display-style", g("dstyle")]
+        if not g("preamble"):
+            a.append("--no-preamble")
+        a += ["--image-dir", g("imgdir") or "."]
+        if g("imgsize") == "fixed":
+            a += ["--image-size", "fixed", "--image-width", g("imgwidth") or self.DEFAULTS["imgwidth"]]
+        elif abs(g("imgmax") - self.DEFAULTS["imgmax"]) > 1e-9:
+            a += ["--image-max", "%g" % g("imgmax")]
+        if not g("crop"):
+            a.append("--no-crop")
+        if g("metafmt") != "pdf":
+            a += ["--metafile-format", g("metafmt")]
+        if g("no_inkscape"):
+            a.append("--no-inkscape")
+        elif g("inkscape"):
+            a += ["--inkscape", g("inkscape")]
+        if g("no_magick"):
+            a.append("--no-imagemagick")
+        elif g("magick"):
+            a += ["--imagemagick", g("magick")]
+        if g("geo") != "none":
+            a += ["--geo", g("geo")]
+        if g("layout"):
+            a.append("--layout=")        # nargs='?' 라서 뒤따르는 입력 파일을 값으로 삼키지 않게 '=' 로 붙인다
+        if g("custompkg"):
+            a += ["--custompkg", g("custompkg")]
+        if g("sans"):
+            a += ["--sans-fonts", g("sans")]
+        if g("stylemap"):
+            a += ["--style-map", g("stylemap")]
+        return a
+
+    def extra_args(self) -> list:
+        """직접 쓴 옵션. 따옴표가 어긋나면 ValueError."""
+        return split_cli_args(self._get("extra"))
+
+    def command_args(self) -> list:
+        return [*self.args(), *self.extra_args(), str(self._hwpx)]
+
+    def _refresh(self):
+        try:
+            parts = self.command_args()
+        except ValueError as e:
+            self.preview.setPlainText(_T(f"직접 쓰는 옵션을 읽지 못했습니다: {e}"))
+            return
+        tool = self._win.hwpx_tool.path()
+        head = shlex.quote(tool.name) if tool else "hwpx2ndhmd"
+        self.preview.setPlainText(" ".join([head] + [shlex.quote(x) for x in parts]))
+
+    # -- 단추 -----------------------------------------------------------------
+
+    def _pick_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "저장 폴더", self.ed_dir.text() or str(Path.home()))
+        if d:
+            self.ed_dir.setText(d)
+
+    def _pick_exe(self, edit, title):
+        n, _ = QFileDialog.getOpenFileName(self, title, edit.text() or str(Path.home()))
+        if n:
+            edit.setText(n)
+
+    def _pick_stylemap(self):
+        n, _ = QFileDialog.getOpenFileName(
+            self, "스타일→환경 JSON", self.ed_stylemap.text() or str(self._hwpx.parent),
+            "JSON (*.json);;모든 파일 (*)")
+        if n:
+            self.ed_stylemap.setText(n)
+
+    def _pick_tool(self):
+        n, _ = QFileDialog.getOpenFileName(
+            self, "hwpx2ndhmd 위치", str(Path.home()),
+            "hwpx2ndhmd (hwpx2ndhmd hwpx2ndhmd.py hwpx2ndhmd.exe);;모든 파일 (*)")
+        if n:
+            self._win.hwpx_tool.set_path(Path(n))
+            self.lb_tool.setText(n)
+            self._refresh()
+
+    def _show_help(self):
+        cmd = self._win.hwpx_tool.command(["--help"])
+        if cmd is None:
+            QMessageBox.information(self, "hwpx 들여오기", "hwpx2ndhmd 를 찾지 못했습니다.")
+            return
+        self.btn_help.setEnabled(False)
+        self._runner = AiRunner(self)
+        self._runner.done.connect(self._help_done)
+        self._runner.start(cmd[0], cmd[1:], None, os.path.dirname(cmd[0]), 30)
+
+    def _help_done(self, ok, out, err):
+        self.btn_help.setEnabled(True)
+        if self._runner is not None:
+            self._runner.deleteLater()
+            self._runner = None
+        ConsoleOutputDialog(self._win, "hwpx2ndhmd 옵션 도움말",
+                            out.strip() or err or "도움말을 얻지 못했습니다.").show()
+
+    def _accept(self):
+        try:
+            self.extra_args()
+        except ValueError as e:
+            QMessageBox.warning(self, "hwpx 들여오기", f"직접 쓰는 옵션을 읽지 못했습니다: {e}")
+            self.tabs.setCurrentIndex(2)
+            return
+        out = self.output_path()
+        if self._place != "move" and not self._win.workspace.contains(out.parent):
+            QMessageBox.warning(
+                self, "작업공간 밖입니다",
+                f"원고는 작업공간 안에만 둘 수 있습니다.\n\n작업공간: {self._win.workspace.root}\n"
+                f"저장 폴더: {out.parent}\n\n"
+                "작업공간을 옮기려면 저장 위치에서 ‘새 폴더에 저장하고, 작업공간을 그 폴더로 옮김’을 고르세요.")
+            self.tabs.setCurrentIndex(0)
+            return
+        if out.exists():
+            r = QMessageBox.question(
+                self, "hwpx 들여오기", f"{out.name} 이(가) 이미 있습니다. 덮어쓸까요?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if r != QMessageBox.Yes:
+                return
+        self._save()
+        self.accept()
+
+    def done(self, r):
+        if self._runner is not None:
+            self._runner.cancel()
+        super().done(r)
+
+
+class HwpxResultDialog(QDialog):
+    """hwpx 들여오기가 끝난 뒤의 결과: 만든 것, 확인할 것(경고), 전체 기록."""
+
+    def __init__(self, window: "MainWindow", md: Path, report: dict, made: list, note: str = "",
+                 can_open: bool = True):
+        super().__init__(window)
+        self.setWindowTitle("hwpx 들여오기 결과")
+        self.resize(720, 520)
+        self._dir = md.parent
+        lay = QVBoxLayout(self)
+        warns = report["warnings"]
+        lay.addWidget(QLabel(f"<b>{_html.escape(md.name)}</b> 을(를) 만들었습니다."))
+        if note:
+            nl = QLabel(note)
+            nl.setWordWrap(True)
+            lay.addWidget(nl)
+        verdict = QLabel(f"확인할 것 {len(warns)}건" if warns else "확인할 것은 없습니다.")
+        if warns:
+            verdict.setStyleSheet("color:#b45309")
+        lay.addWidget(verdict)
+        stats = report["stats"]
+        counts = [f"{_T(label)} {stats[k]}" for k, label in HWPX_STAT_LABELS if stats.get(k)]
+        if counts:
+            c = QLabel(" · ".join(counts))
+            c.setWordWrap(True)
+            lay.addWidget(c)
+        if made:
+            lay.addWidget(QLabel("만든 파일"))
+            mv = QPlainTextEdit("\n".join(_T(x) for x in made))
+            mv.setReadOnly(True)
+            mv.setMaximumHeight(96)
+            lay.addWidget(mv)
+        if warns:
+            lay.addWidget(QLabel("확인할 것"))
+            wv = QPlainTextEdit("\n".join(_T(x) for x in warns))
+            wv.setReadOnly(True)
+            lay.addWidget(wv, 1)
+        self.log = QPlainTextEdit(report["log"].strip())
+        self.log.setReadOnly(True)
+        mono = QFont("monospace")
+        mono.setStyleHint(QFont.Monospace)
+        self.log.setFont(mono)
+        self.log.setVisible(not warns and not counts)
+        lay.addWidget(self.log, 1)
+        row = QHBoxLayout()
+        self.btn_log = QPushButton("전체 기록 보기")
+        self.btn_log.setCheckable(True)
+        self.btn_log.setChecked(self.log.isVisible())
+        self.btn_log.toggled.connect(self.log.setVisible)
+        row.addWidget(self.btn_log)
+        b_dir = QPushButton("폴더 보기")
+        b_dir.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self._dir))))
+        row.addWidget(b_dir)
+        row.addStretch(1)
+        b_open = QPushButton("원고 열기")
+        b_open.setDefault(True)
+        b_open.setEnabled(can_open)
+        b_open.clicked.connect(self.accept)
+        row.addWidget(b_open)
+        b_close = QPushButton("닫기")
+        b_close.clicked.connect(self.reject)
+        row.addWidget(b_close)
+        lay.addLayout(row)
+
+
 class ExtToolSettingsDialog(QDialog):
     """외부 도구 목록: 이름·명령·방식, 추가 검색 폴더, 제한 시간."""
 
@@ -20319,6 +20973,11 @@ class MainWindow(QMainWindow):
         self._last_html = None
         self.typst_tool = Ndhmd2typstTool(self._settings, self.tool)
         self._typst_proc = None
+        self.hwpx_tool = Hwpx2ndhmdTool(self._settings, self.tool)
+        self._hwpx_proc = None
+        self._hwpx_prog = None
+        self._hwpx_cancelled = False
+        self._hwpx_place = "sub"
         self._last_typst = None
         self._thebib_proc = None
         self._lint_proc = None
@@ -20517,6 +21176,8 @@ class MainWindow(QMainWindow):
         act(m, "새 원고(&N)…", QKeySequence.New, self.new_file)
         act(m, "열기(&O)…", QKeySequence.Open, self.open_file)
         act(m, "들여오기(&I)…", None, self.import_file)
+        other_menu = m.addMenu("다른 형식에서 들여오기(&X)")
+        act(other_menu, "한글 문서(.hwpx)…", None, self.import_hwpx)
         act(m, "저장(&S)", QKeySequence.Save, self.save_file)
         act(m, "다른 이름으로 저장(&A)…", "Ctrl+Shift+S", self.save_file_as)
         m.addSeparator()
@@ -24476,6 +25137,153 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "HTML 열기", f"{out.name} 을(를) 열지 못했습니다.")
 
     # (--pdf 로 만든 PDF 도 같은 길로 열린다: 시스템 기본 앱이 연다.)
+
+    # -- hwpx 들여오기 (hwpx2ndhmd) -------------------------------------------------
+
+    def _ensure_hwpx_tool(self) -> bool:
+        if self.hwpx_tool.path() is not None:
+            return True
+        QMessageBox.information(
+            self, "hwpx2ndhmd 를 찾지 못했습니다",
+            "PATH 와 ndhmd4tex 가 있는 폴더에 hwpx2ndhmd 가 없습니다. 위치를 지정해 주세요.")
+        name, _ = QFileDialog.getOpenFileName(
+            self, "hwpx2ndhmd 위치", str(Path.home()),
+            "hwpx2ndhmd (hwpx2ndhmd hwpx2ndhmd.py hwpx2ndhmd.exe);;모든 파일 (*)")
+        if not name:
+            return False
+        self.hwpx_tool.set_path(Path(name))
+        return True
+
+    def import_hwpx(self):
+        """[파일] ▸ 다른 형식에서 들여오기 ▸ 한글 문서(.hwpx).
+
+        hwpx 는 어디에 있어도 된다(작업공간 밖이 흔하다) — 읽기만 한다. 변환 결과(원고·그림·
+        환경 정의 등)는 작업공간 안의 새 폴더에 만든다."""
+        if not self._require_workspace():
+            return
+        if self._hwpx_proc is not None:
+            QMessageBox.information(self, "hwpx 들여오기", "이미 변환 중입니다.")
+            return
+        if not self._ensure_hwpx_tool():
+            return
+        st = self._settings
+        start = st.value("hwpx/last_dir", "", type=str)
+        if not start or not Path(start).is_dir():
+            start = str(Path.home())
+        name, _ = QFileDialog.getOpenFileName(
+            self, "hwpx 들여오기", start, "한글 문서 (*.hwpx);;모든 파일 (*)")
+        if not name:
+            return
+        hwpx = Path(name)
+        st.setValue("hwpx/last_dir", str(hwpx.parent))
+        dlg = HwpxImportDialog(self, hwpx, self.workspace.root / hwpx.stem)
+        if dlg.exec() != QDialog.Accepted:
+            return
+        self._hwpx_place = dlg.place()
+        self._start_hwpx(hwpx, dlg.output_path(), dlg.command_args())
+
+    def _start_hwpx(self, hwpx: Path, md: Path, args: list):
+        from PySide6.QtWidgets import QProgressDialog
+        cmd = self.hwpx_tool.command(args)
+        if cmd is None:
+            return
+        try:
+            md.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            QMessageBox.warning(self, "hwpx 들여오기", f"저장 폴더를 만들지 못했습니다: {e}")
+            return
+        proc = QProcess(self)
+        proc.setWorkingDirectory(str(md.parent))
+        proc.setProcessChannelMode(QProcess.MergedChannels)       # 경고·통계는 표준 오류로만 나온다
+        env = QProcessEnvironment.systemEnvironment()
+        env.insert("PYTHONUTF8", "1")
+        env.insert("PYTHONIOENCODING", "utf-8")
+        proc.setProcessEnvironment(env)
+        t0 = time.time()
+        proc.finished.connect(lambda code, stt, p=proc, h=hwpx, m=md, t=t0: self._hwpx_finished(p, h, m, t))
+        proc.errorOccurred.connect(lambda e, p=proc: self._hwpx_failed(p, e))
+        self._hwpx_proc = proc
+        self._hwpx_cancelled = False
+        prog = QProgressDialog(_T(f"{hwpx.name} 변환 중…"), _T("취소"), 0, 0, self)
+        prog.setWindowTitle("hwpx 들여오기")
+        prog.setWindowModality(Qt.WindowModal)
+        prog.setMinimumDuration(400)
+        prog.canceled.connect(self._hwpx_cancel)
+        self._hwpx_prog = prog
+        self.statusBar().showMessage(f"{hwpx.name} → ndhmd 변환 중…")
+        proc.start(cmd[0], cmd[1:])
+
+    def _hwpx_cancel(self):
+        if self._hwpx_proc is not None:
+            self._hwpx_cancelled = True
+            self._hwpx_proc.kill()
+
+    def _hwpx_close_progress(self):
+        prog, self._hwpx_prog = self._hwpx_prog, None
+        if prog is not None:
+            prog.blockSignals(True)         # close() 가 canceled 를 내보내 프로세스를 죽이지 않게
+            prog.close()
+            prog.deleteLater()
+
+    def _hwpx_failed(self, proc, err):
+        if proc is not self._hwpx_proc or err != QProcess.FailedToStart:
+            return
+        self._hwpx_proc = None
+        self._hwpx_close_progress()
+        QMessageBox.warning(self, "실행 실패", "hwpx2ndhmd 를 실행하지 못했습니다.")
+
+    @staticmethod
+    def _hwpx_made_files(folder: Path, since: float) -> list:
+        """이번 변환이 쓴 파일 목록. 그림처럼 하위 폴더에 많이 생긴 것은 폴더별로 개수만 센다."""
+        top, sub = [], {}
+        try:
+            for root, dirs, files in os.walk(folder):
+                dirs[:] = sorted(dirs)[:50]
+                for fn in sorted(files):
+                    fp = Path(root) / fn
+                    try:
+                        if fp.stat().st_mtime < since - 2:
+                            continue
+                    except OSError:
+                        continue
+                    rel = fp.relative_to(folder)
+                    if len(rel.parts) == 1:
+                        top.append(fn)
+                    else:
+                        sub[rel.parts[0]] = sub.get(rel.parts[0], 0) + 1
+        except OSError:
+            pass
+        return top + [f"{d}/ — {n}개" for d, n in sorted(sub.items())]
+
+    def _hwpx_finished(self, proc, hwpx: Path, md: Path, t0: float):
+        if proc is not self._hwpx_proc:
+            return
+        self._hwpx_proc = None
+        self._hwpx_close_progress()
+        raw = decode_subprocess_output(bytes(proc.readAllStandardOutput())).strip()
+        if self._hwpx_cancelled:
+            self.statusBar().showMessage("hwpx 들여오기를 취소했습니다.", 5000)
+            return
+        if proc.exitStatus() != QProcess.NormalExit or proc.exitCode() != 0 or not md.exists():
+            ConsoleOutputDialog(self, "hwpx 들여오기 실패", raw or "출력이 없습니다.").show()
+            self.statusBar().showMessage("hwpx 들여오기 실패", 5000)
+            return
+        report = hwpx_parse_report(raw)
+        n = len(report["warnings"])
+        self.statusBar().showMessage(
+            f"{hwpx.name} 들여오기 완료 — {md.name} (확인할 것 {n}건)" if n
+            else f"{hwpx.name} 들여오기 완료 — {md.name}", 8000)
+        note, can_open = "", True
+        if self._hwpx_place == "move" and md.parent.resolve() != self.workspace.root.resolve():
+            self.switch_workspace(md.parent)          # 저장하지 않은 편집은 여기서 묻는다
+            if self.workspace.root.resolve() != md.parent.resolve():
+                can_open = False                      # 사용자가 취소 → 작업공간은 그대로
+                note = _T("작업공간을 옮기지 않았습니다. 만든 원고는 아래 폴더에 있습니다: ") + str(md.parent)
+        else:
+            self.refresh_drawer()
+        dlg = HwpxResultDialog(self, md, report, self._hwpx_made_files(md.parent, t0), note, can_open)
+        if dlg.exec() == QDialog.Accepted and can_open:
+            self.open_path(md)
 
     # -- Typst 변환 (ndhmd2typst, 시제품) -------------------------------------------
 
@@ -28540,6 +29348,110 @@ _EN = {
     'PATH 와 ndhmd4tex 가 있는 폴더에 ndhmd2typst 가 없습니다. 위치를 지정해 주세요.': 'ndhmd2typst is not on PATH or beside ndhmd4tex. Please locate it.',
     'ndhmd2typst 위치': 'Locate ndhmd2typst',
     'ndhmd2typst 를 실행하지 못했습니다.': 'Could not run ndhmd2typst.',
+    '기본 옵션': 'Basic options',
+    '고급 옵션': 'Advanced options',
+    'JSON (*.json);;모든 파일 (*)': 'JSON (*.json);;All files (*)',
+    '다른 형식에서 들여오기(&X)': 'Import from Other Formats(&X)',
+    '한글 문서(.hwpx)…': 'Hancom document (.hwpx)…',
+    'hwpx2ndhmd 를 찾지 못했습니다': 'hwpx2ndhmd not found',
+    'PATH 와 ndhmd4tex 가 있는 폴더에 hwpx2ndhmd 가 없습니다. 위치를 지정해 주세요.': 'hwpx2ndhmd is not on PATH or beside ndhmd4tex. Please locate it.',
+    'hwpx2ndhmd 위치': 'Locate hwpx2ndhmd',
+    'hwpx2ndhmd (hwpx2ndhmd hwpx2ndhmd.py hwpx2ndhmd.exe);;모든 파일 (*)': 'hwpx2ndhmd (hwpx2ndhmd hwpx2ndhmd.py hwpx2ndhmd.exe);;All files (*)',
+    'hwpx 들여오기': 'Import hwpx',
+    '이미 변환 중입니다.': 'A conversion is already running.',
+    '한글 문서 (*.hwpx);;모든 파일 (*)': 'Hancom documents (*.hwpx);;All files (*)',
+    '저장 폴더를 만들지 못했습니다: {}': 'Could not create the output folder: {0}',
+    '{} → ndhmd 변환 중…': '{0} → converting to ndhmd…',
+    'hwpx 들여오기를 취소했습니다.': 'hwpx import cancelled.',
+    'hwpx 들여오기 실패': 'hwpx import failed',
+    '{} 들여오기 완료 — {} (확인할 것 {}건)': '{0} imported — {1} ({2} to check)',
+    '{} 들여오기 완료 — {}': '{0} imported — {1}',
+    'hwpx2ndhmd 를 실행하지 못했습니다.': 'Could not run hwpx2ndhmd.',
+    '{}/ — {}개': '{0}/ — {1} files',
+    '저장 폴더': 'Output folder',
+    '원고 이름': 'Manuscript name',
+    '자동 — 개요 스타일, 없으면 번호 머리표로 추정': 'Auto — outline styles, else guess from numbered headings',
+    '개요 스타일만': 'Outline styles only',
+    '제목을 만들지 않음': 'Do not make headings',
+    '자동 — 단순한 표는 마크다운 표, 어려우면 tabularray': 'Auto — Markdown tables when simple, tabularray when hard',
+    '마크다운 표만 (병합·그림이 있으면 자리 표시)': 'Markdown tables only (placeholder if merged cells or pictures)',
+    '병합 표도 grid 표로': 'Merged tables as grid tables',
+    '모두 tabularray 원문으로': 'All as tabularray source',
+    '표를 바꾸지 않고 칸 속 글만 남김': 'Do not convert tables; keep the cell text only',
+    '[^1] 각주로 (문단 바로 뒤에 정의)': 'As [^1] footnotes (defined right after the paragraph)',
+    '문장 속 ^[…] 로': 'Inline ^[…]',
+    '버림': 'Drop',
+    '표지 없이 문서 끝에 평문단으로 모음': 'Collect at the end as plain paragraphs, no markers',
+    '[^en1]{end} 미주로': 'As [^en1]{end} endnotes',
+    '문서 끝 별면에 모음': 'Collect on a separate page at the end',
+    '글자 서식 옮기기 (굵게·기울임·취소선·밑줄·강조점·산세리프)': 'Carry over character formatting (bold, italic, strikeout, underline, emphasis dots, sans-serif)',
+    '한글의 강제 줄바꿈(Shift+Enter)을 줄바꿈으로 남김': 'Keep forced line breaks (Shift+Enter) as line breaks',
+    '문단 스타일 → 환경 정의 파일(.envs.tex)을 원고 머리에서 불러오기': 'Load the style → environment definitions (.envs.tex) from the manuscript header',
+    '그림 폴더': 'Picture folder',
+    '비우면 원고와 같은 폴더': 'Empty = same folder as the manuscript',
+    '그림 크기': 'Picture size',
+    '문서에 적힌 크기를 본문 너비의 비율로': "Use the document's size as a ratio of the text width",
+    '모두 같은 폭으로': 'Same width for all',
+    '폭 상한 (본문 너비 대비)': 'Maximum width (of text width)',
+    '같은 폭': 'Common width',
+    '문서의 그림 잘라내기를 반영': "Apply the document's picture cropping",
+    'WMF·EMF 변환 형식': 'WMF/EMF conversion format',
+    'PDF — 벡터 그대로 (잘라낸 그림은 PNG)': 'PDF — stays vector (cropped pictures become PNG)',
+    'Inkscape 위치': 'Locate Inkscape',
+    'ImageMagick(magick) 위치': 'Locate ImageMagick (magick)',
+    'Inkscape 를 쓰지 않음': 'Do not use Inkscape',
+    'ImageMagick 을 쓰지 않음': 'Do not use ImageMagick',
+    '한글의 WMF·EMF 그림은 TeX 이 읽지 못해 PNG·PDF 로 바꿔야 합니다. 경로를 비워 두면 PATH 와 설치 위치에서 찾고, 어느 쪽도 없으면 그림 자리만 주석으로 남습니다.': 'TeX cannot read the WMF/EMF pictures of Hangul documents, so they must become PNG/PDF. If a path is empty, PATH and the usual install folders are searched; if neither tool exists, only a commented-out placeholder is left.',
+    '그림·도구': 'Pictures and tools',
+    '용지·여백 (--geo)': 'Paper size and margins (--geo)',
+    'oblivoir — fapapersize 로 용지·여백 지정': 'oblivoir — set paper size and margins with fapapersize',
+    'geometry — geometry 패키지로 용지·여백 지정': 'geometry — set paper size and margins with the geometry package',
+    '넣지 않음': 'Do not add',
+    '쪽 설정(용지·여백·단·머리말·쪽 번호 등)을 .layout.json 에 기록 (참고용)': 'Record the page setup (paper, margins, columns, headers, page numbers…) in .layout.json (for reference)',
+    '수식만 있는 줄을 디스플레이 수식으로 추정': 'Guess display equations from lines that hold only an equation',
+    '디스플레이 수식 표기': 'Display equation notation',
+    '수식이 있으면 front matter 에 amsmath·amssymb 를 불러옴': 'Load amsmath and amssymb in the front matter when there are equations',
+    '추가 패키지': 'Extra packages',
+    '예: esint,mystyle': 'e.g. esint,mystyle',
+    '산세리프로 볼 서체 이름': 'Font names to treat as sans-serif',
+    '예: 나눔고딕,Pretendard': 'e.g. NanumGothic,Pretendard',
+    '스타일→환경 JSON': 'Style → environment JSON',
+    '스타일→환경 JSON (*.json);;모든 파일 (*)': 'JSON (*.json);;All files (*)',
+    '직접 쓰는 옵션': 'Options typed by hand',
+    '예: --long-table 0 --heading-threshold 4': 'e.g. --long-table 0 --heading-threshold 4',
+    '위치 바꾸기…': 'Change…',
+    '찾지 못했습니다': 'Not found',
+    '자동으로 찾음: {}': 'Found automatically: {0}',
+    '자동으로 찾지 못했습니다 (설치하지 않았다면 비워 두세요)': 'Not found automatically (leave empty if not installed)',
+    '직접 쓰는 옵션을 읽지 못했습니다: {}': 'Could not read the options typed by hand: {0}',
+    'hwpx2ndhmd 를 찾지 못했습니다.': 'hwpx2ndhmd was not found.',
+    'hwpx2ndhmd 옵션 도움말': 'hwpx2ndhmd option help',
+    '원고는 작업공간 안에만 둘 수 있습니다.\n\n작업공간: {}\n저장 폴더: {}\n\n작업공간을 옮기려면 저장 위치에서 ‘새 폴더에 저장하고, 작업공간을 그 폴더로 옮김’을 고르세요.': 'Manuscripts can only live inside the workspace.\n\nWorkspace: {0}\nOutput folder: {1}\n\nTo move the workspace instead, choose “Save to a new folder and move the workspace there” under Save location.',
+    '{} 이(가) 이미 있습니다. 덮어쓸까요?': '{0} already exists. Overwrite it?',
+    '실행할 명령': 'Command to run',
+    'hwpx 들여오기 결과': 'hwpx import result',
+    '<b>{}</b> 을(를) 만들었습니다.': '<b>{0}</b> was created.',
+    '확인할 것 {}건': '{0} to check',
+    '확인할 것은 없습니다.': 'Nothing to check.',
+    '만든 파일': 'Files created',
+    '확인할 것': 'To check',
+    '전체 기록 보기': 'Show full log',
+    '폴더 보기': 'Show folder',
+    '원고 열기': 'Open manuscript',
+    '디스플레이 수식': 'display equations',
+    '저장한 그림': 'saved pictures',
+    '마크다운 표': 'Markdown tables',
+    'tabularray 표': 'tabularray tables',
+    '글만 남긴 표': 'tables kept as text',
+    '미주': 'endnotes',
+    '제목(개요 스타일)': 'headings (outline style)',
+    '제목(스타일 이름)': 'headings (style name)',
+    '제목(추정)': 'headings (guessed)',
+    '자동 번호 문단': 'auto-numbered paragraphs',
+    '도형·글상자': 'shapes and text boxes',
+    '변환하지 못한 표 {}개: 원고에 <!-- TABLE … --> 자리 표시가 있습니다.': 'Tables not converted ({0}): the manuscript has <!-- TABLE … --> placeholders.',
+    'WMF·EMF 그림 {}개: 삽입 명령을 주석으로 막아 두었습니다. Inkscape 나 ImageMagick 이 있으면 PNG·PDF 로 바뀝니다.': 'WMF/EMF pictures ({0}): the insert commands are commented out. With Inkscape or ImageMagick they become PNG/PDF.',
+    'OLE 개체 {}개는 변환하지 못했습니다(자리만 주석으로 남김).': 'OLE objects not converted ({0}): only a comment is left.',
     'Typst 변환 실패': 'Typst conversion failed',
     'Typst 변환 — 알림': 'Typst conversion — notes',
     '실행 전 확인': 'Confirm before run',
@@ -29496,6 +30408,14 @@ _EN = {
     'CJK 낫표(『』 「」)': 'CJK corner brackets (『』 「」)',
     '프랑스식 기메(«» ‹›)': 'French guillemets («» ‹›)',
     '작업공간 전환': 'Switch workspace',
+    '저장 위치': 'Save location',
+    '현재 작업공간 바로 아래에 저장': 'Save directly in the current workspace',
+    '작업공간 안의 하위 폴더에 저장 (작업공간은 그대로)': 'Save in a subfolder of the workspace (keep the workspace)',
+    '새 폴더에 저장하고, 작업공간을 그 폴더로 옮김': 'Save to a new folder and move the workspace there',
+    '작업공간의 맨 위 폴더에 원고를 만듭니다. 그림 폴더와 .envs.tex·서체 보고서도 그 자리에 생기므로 작업공간이 어수선해질 수 있습니다.': 'The manuscript is created in the top folder of the workspace. The picture folder, .envs.tex and the font report also appear there, which can clutter the workspace.',
+    '작업공간 안의 폴더여야 합니다. 그림·환경 정의(.envs.tex)·서체 보고서도 이 폴더에 생깁니다. 작업공간은 바뀌지 않지만, 하위 폴더의 원고는 작업공간의 일부 기능(목록·검색 등)에서 불편할 수 있습니다.': 'It must be a folder inside the workspace. Pictures, the environment definitions (.envs.tex) and the font report are written there too. The workspace does not change, but a manuscript in a subfolder can be awkward with some workspace features (lists, search and so on).',
+    '작업공간 밖이어도 됩니다(없으면 만듭니다). 변환이 끝나면 이 폴더를 새 작업공간으로 엽니다. 지금의 작업공간은 [파일] ▸ 작업공간 이력에서 다시 열 수 있습니다.': 'It may be outside the workspace (it is created if missing). When the conversion finishes, this folder becomes the new workspace. You can reopen the current workspace from File ▸ Workspace history.',
+    '작업공간을 옮기지 않았습니다. 만든 원고는 아래 폴더에 있습니다: ': 'The workspace was not moved. The manuscript is in this folder: ',
     '작업공간: ': 'Workspace: ',
     '  (원고 ': '  (manuscripts: ',
     '개)': ')',
