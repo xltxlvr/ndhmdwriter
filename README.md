@@ -67,10 +67,16 @@ currently Korean only.
 | TeX Live, `ksruncltex` or `latexmk` | compile, math preview, snippet figures |
 | `dvisvgm`, `pdftocairo` or `pdftoppm` | math preview images |
 | Pillow (optional) | converting webp/tiff/gif images |
+| [pandoc](https://pandoc.org) | importing Word (`.docx`) files through `docx2ndhmd` |
 
 Windows, macOS and Linux are supported. Everything except the editor itself
 degrades gracefully when its external tool is missing; the app tells you which
 tool it could not find and lets you point to it.
+
+**Importing Word documents requires pandoc.** *File ▸ Import from Other Formats ▸
+Word document (.docx)* runs `docx2ndhmd`, which relies on pandoc. pandoc is not
+bundled with ndhmdWriter: install it separately and make sure it is on your `PATH`.
+If it is missing, the Writer only shows a notice and does not start the import.
 
 ## Installation and running
 
@@ -103,13 +109,17 @@ assistant are never translated. Untranslated strings simply stay in Korean.
 
 ## Related tools
 
-- **ndhmd4tex** — the ndhmd → LaTeX converter (0.20.0), including pandoc-style
-  grid tables.
-- **ndhmdsync** (0.5.6) — source ↔ PDF synchronization.
+- **ndhmd4tex** — the ndhmd → LaTeX converter, including pandoc-style grid
+  tables.
+- **ndhmdsync** — source ↔ PDF synchronization.
 - **ksruncltex** — a cluttex wrapper used as a compile backend.
 - **tblrDoumi** — a standalone table-to-LaTeX helper; the Writer exchanges tables
   with it as `.tblr` JSON.
-- **pmime** (core 0.17.1) — the CJK romanization input engine.
+- **docx2ndhmd** — converts Word (`.docx`) documents to ndhmd (requires pandoc).
+- **scriv2ndhmd** — converts Scrivener 3 projects written in MultiMarkdown to ndhmd.
+- **[hwpx2ndhmd](https://github.com/xltxlvr/hwpx2ndhmd)** — converts Hangul (`.hwpx`) documents to ndhmd. It is maintained
+  in its own repository.
+- **pmime** — the CJK romanization input engine.
 
 ## Documentation
 
