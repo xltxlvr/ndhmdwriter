@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.20.4"
+__version__ = "0.21.7"
 
 from contextlib import contextmanager
 
@@ -52,6 +52,39 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass
 from pathlib import Path
+
+
+
+def _run_tool_main():
+    """`ndhmdWriter --run-tool <모듈 이름 | 파일.py> [옵션…]`: 창을 띄우지 않고 변환기 하나를 실행한다.
+
+    Writer 에 묶어 둔(PyInstaller) 변환기와 바깥의 .py 변환기를 Writer 자신의 파이썬으로 돌리는 길이다
+    (묶은 앱에서는 sys.executable 이 파이썬이 아니라 Writer 라서 `python 변환기.py` 를 쓸 수 없다).
+    PySide6 를 불러오기 전에 끝나므로 빠르고, 창이 뜨지 않는다."""
+    import importlib
+    import runpy
+    name = sys.argv[2]
+    sys.argv = [name] + sys.argv[3:]
+    if sys.stdout is None or sys.stderr is None:            # 창만 있는 Windows 앱: 표준 출력이 없다
+        sink = open(os.environ.get("NDHMD_TOOL_LOG") or os.devnull, "a", encoding="utf-8", buffering=1)
+        if sys.stdout is None:
+            sys.stdout = sink
+        if sys.stderr is None:
+            sys.stderr = sink
+    if name.lower().endswith(".py") and os.path.isfile(name):
+        sys.path.insert(0, os.path.dirname(os.path.abspath(name)))
+        runpy.run_path(name, run_name="__main__")
+    else:
+        importlib.import_module(name).main()
+    sys.exit(0)
+
+
+if __name__ == "__main__" and len(sys.argv) > 2 and sys.argv[1] == "--run-tool":
+    _run_tool_main()
+
+import typing
+if typing.TYPE_CHECKING:        # 실행되지 않는다. PyInstaller 가 이 변환기들을 앱에 넣게 하는 표시(없으면 건너뜀)
+    import docx2ndhmd, docx2tblr, scriv2ndhmd, hwpx2ndhmd      # noqa: F401,E401
 
 from PySide6.QtCore import (QObject, QPoint, QRect, QRectF, QRunnable, QSettings, QSize, Qt,
                             QThreadPool, QTimer, Signal, Slot)
@@ -2212,6 +2245,171 @@ class Editor(QPlainTextEdit):
         self.setTextCursor(c2)
         return True
 
+    # -- 탭 나열 → 표 ------------------------------------------------------------
+
+    #: 칸을 나누는 것: 탭(앞뒤 빈칸 포함), 또는 빈칸 4개 이상(붙여 넣으며 탭이 빈칸이 된 글).
+    TAB_SPLIT_RE = re.compile(r" *\t[ \t]*| {4,}")
+
+    def tabbed_block(self):
+        """(첫 블록 번호, 끝 블록 번호, 칸 목록들). 선택이 있으면 걸친 줄, 없으면 커서 줄에서
+        위아래로 이어진 '칸이 둘 이상인 줄'. 표로 만들 수 없으면 None."""
+        doc = self.document()
+        cur = self.textCursor()
+
+        def cells(n):
+            return self.TAB_SPLIT_RE.split(doc.findBlockByNumber(n).text().strip())
+
+        if cur.hasSelection():
+            a, b = cur.selectionStart(), cur.selectionEnd()
+            first = doc.findBlock(a).blockNumber()
+            end = doc.findBlock(b)
+            last = end.blockNumber() - (1 if end.position() == b and end.blockNumber() > first else 0)
+        else:
+            first = last = cur.blockNumber()
+            if len(cells(first)) < 2:
+                return None
+            while first > 0 and len(cells(first - 1)) > 1:
+                first -= 1
+            while last + 1 < doc.blockCount() and len(cells(last + 1)) > 1:
+                last += 1
+        rows = [cells(n) for n in range(first, last + 1) if doc.findBlockByNumber(n).text().strip()]
+        ncol = max((len(r) for r in rows), default=0)
+        if ncol < 2:
+            return None
+        return first, last, [r + [""] * (ncol - len(r)) for r in rows]
+
+    @staticmethod
+    def tabbed_table(rows, header: bool) -> str:
+        """header 면 파이프 표(첫 줄이 머리행), 아니면 머리행 없는 grid 표(`=` 줄 없음)."""
+        if header:                  # 파이프 표에서만 | 를 막는다(grid 표는 그대로 두어야 \ 가 안 찍힌다)
+            rows = [[_UNESC_PIPE_RE.sub(lambda m: r"\|", c) for c in r] for r in rows]
+
+        def width(t):               # ndhmd4tex 의 grid 표와 같게: 전각 2칸
+            return sum(2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1 for ch in t)
+
+        w = [max(3, max(width(r[i]) for r in rows)) for i in range(len(rows[0]))]
+
+        def line(r):
+            return "|" + "|".join(f" {c}{' ' * (w[i] - width(c))} " for i, c in enumerate(r)) + "|"
+
+        if header:
+            sep = "|" + "|".join("-" * (x + 2) for x in w) + "|"
+            return "\n".join([line(rows[0]), sep] + [line(r) for r in rows[1:]])
+        rule = "+" + "+".join("-" * (x + 2) for x in w) + "+"
+        out = [rule]
+        for r in rows:
+            out += [line(r), rule]
+        return "\n".join(out)
+
+    def replace_with_table(self, first: int, last: int, table: str):
+        """first~last 블록을 표로 바꾼다. 앞뒤가 글이면 빈 줄을 둔다. 실행 취소 한 번."""
+        doc = self.document()
+        a = doc.findBlockByNumber(first)
+        b = doc.findBlockByNumber(last)
+        if first > 0 and doc.findBlockByNumber(first - 1).text().strip():
+            table = "\n" + table
+        if last + 1 < doc.blockCount() and doc.findBlockByNumber(last + 1).text().strip():
+            table += "\n"
+        c = QTextCursor(doc)
+        c.beginEditBlock()
+        c.setPosition(a.position())
+        c.setPosition(b.position() + b.length() - 1, QTextCursor.KeepAnchor)
+        c.insertText(table)
+        c.endEditBlock()
+        self.setTextCursor(c)
+
+    # -- 주석 처리 ↔ 풀기 (Ctrl+/) ----------------------------------------------
+
+    def toggle_comment(self) -> str:
+        """`<!-- … -->` 로 주석 처리하거나 푼다. 되돌려 주는 값: "on"·"off"·"none"(할 것 없음)·
+        "nested"(안에 이미 주석이 있어 겹칠 수 없음)·"meta"(front matter 안).
+
+        - 커서(선택)가 주석 안이면 그 주석을 푼다(여러 줄 주석이면 통째로).
+        - 한 줄 안의 일부를 선택했으면 그 부분만 묶는다.
+        - 그 밖에는 커서 줄, 또는 선택이 걸친 줄 전체를 한 주석으로 묶는다."""
+        doc = self.document()
+        text = doc.toPlainText()
+        cur = self.textCursor()
+
+        def to_py(q):                       # Qt 위치(UTF-16) → 파이썬 글자 위치 (확장 한자 대비)
+            return len(text.encode("utf-16-le")[:q * 2].decode("utf-16-le", "ignore"))
+
+        def to_q(i):
+            return len(text[:i].encode("utf-16-le")) // 2
+
+        a, b = to_py(cur.selectionStart()), to_py(cur.selectionEnd())
+        has_sel = b > a
+        if has_sel and text[b - 1] == "\n":
+            b -= 1                          # 다음 줄 맨 앞에서 끝난 선택
+        ls = text.rfind("\n", 0, a) + 1
+        le = text.find("\n", b)
+        le = len(text) if le < 0 else le
+        # 대상: 걸친 줄에서 앞뒤 빈칸·빈 줄을 뺀 구간
+        seg = text[ls:le]
+        s0 = ls + len(seg) - len(seg.lstrip())
+        e0 = le - (len(seg) - len(seg.rstrip()))
+
+        if text.startswith("---\n"):
+            close = re.search(r"^(?:---|\.\.\.)[ \t]*$", text[4:], re.M)
+            if close and s0 < 4 + close.end():
+                return "meta"
+
+        spans = [m.span() for m in _MD_COMMENT_RE.finditer(text)]
+        hit = [(x, y) for x, y in spans if x <= a and b <= y and (has_sel or x < a < y)]
+        if not hit and e0 > s0:             # 걸친 줄이 주석(들)과 빈칸뿐이면 모두 푼다
+            inside = [(x, y) for x, y in spans if x < e0 and y > s0]
+            if inside:
+                rest, pos = "", s0
+                for x, y in inside:
+                    rest += text[pos:max(pos, x)]
+                    pos = y
+                rest += text[pos:e0]
+                if not rest.strip():
+                    hit = inside
+
+        edits = []                          # (시작, 끝, 넣을 글)
+        if hit:
+            for x, y in hit:
+                o = x + 4 + (1 if text[x + 4:x + 5] == " " else 0)
+                c = y - 3 - (1 if y - 4 >= o and text[y - 4] == " " else 0)
+                edits += [(x, o, ""), (max(o, c), y, "")]
+            state = "off"
+        else:
+            if has_sel and "\n" not in text[a:b] and (a > s0 or b < e0):
+                x, y = a, b
+            else:
+                x, y = s0, e0
+            if y <= x or not text[x:y].strip():
+                return "none"
+            part = text[x:y]
+            if "<!--" in part or "-->" in part or any(p < y and q > x for p, q in spans):
+                return "nested"
+            edits = [(x, x, "<!-- "), (y, y, " -->")]
+            state = "on"
+
+        first = min(e[0] for e in edits)
+        old_end = max(e[1] for e in edits)
+        delta = sum(len(t) - (y - x) for x, y, t in edits)
+        qedits = [(to_q(x), to_q(y), t) for x, y, t in edits]
+        q_first = to_q(first)
+        c = QTextCursor(doc)
+        c.beginEditBlock()
+        for x, y, t in sorted(qedits, reverse=True):
+            c.setPosition(x)
+            c.setPosition(y, QTextCursor.KeepAnchor)
+            c.insertText(t)
+        c.endEditBlock()
+        new = doc.toPlainText()
+        text_end = len(new[:old_end + delta].encode("utf-16-le")) // 2
+        sel = QTextCursor(doc)
+        if has_sel:                         # 다시 누르면 되돌릴 수 있게 바꾼 구간을 선택해 둔다
+            sel.setPosition(q_first)
+            sel.setPosition(text_end, QTextCursor.KeepAnchor)
+        else:
+            sel.setPosition(text_end - (4 if state == "on" else 0))
+        self.setTextCursor(sel)
+        return state
+
     def delete_to_line_end(self) -> bool:
         """커서에서 그 줄(문단) 끝까지 지운다. 이미 줄 끝이면 줄바꿈을
         지워 다음 줄을 끌어올린다(Emacs 의 Ctrl+K 처럼). 클립보드는
@@ -3280,6 +3478,15 @@ class Editor(QPlainTextEdit):
                     is_valid_table = True
                 else:
                     error_msg = err
+
+            comment_action = menu.addAction(_T("주석 처리/풀기"))
+            comment_action.setShortcut(QKeySequence("Ctrl+/"))
+            comment_action.setShortcutContext(Qt.WidgetShortcut)
+            comment_action.triggered.connect(lambda: host._toggle_comment())
+
+            tabs_action = menu.addAction(_T("탭 나열을 표로…"))
+            tabs_action.setEnabled(self.tabbed_block() is not None)
+            tabs_action.triggered.connect(lambda: host._tabs_to_table())
 
             table_action = menu.addAction("간단 표 편집기에서 편집…")
             if is_valid_table:
@@ -6761,6 +6968,8 @@ class Ndhmd2htmlTool:
 
     SETTING = "tool/ndhmd2html"
     NAMES = ("ndhmd2html", "ndhmd2html.py")
+    #: Writer 에 함께 묶어 둔 변환기의 모듈 이름(없으면 None). 바깥에서 도구를 못 찾았을 때 이것을 쓴다.
+    MODULE = None
 
     def __init__(self, settings: QSettings, tex_tool: "Ndhmd4tex"):
         self._settings = settings
@@ -6783,13 +6992,55 @@ class Ndhmd2htmlTool:
     def set_path(self, path: Path):
         self._settings.setValue(self.SETTING, str(path))
 
+    def embedded(self) -> bool:
+        """Writer 에 함께 묶여(또는 Writer 옆에 놓여) 불러올 수 있는 변환기인가."""
+        if not self.MODULE:
+            return False
+        try:
+            return importlib.util.find_spec(self.MODULE) is not None
+        except (ImportError, ValueError):
+            return False
+
+    def available(self) -> bool:
+        return self.path() is not None or self.embedded()
+
+    def where(self) -> str:
+        """화면에 보일 위치: 찾은 파일, 없으면 내장."""
+        p = self.path()
+        if p is not None:
+            return str(p)
+        return _T(f"내장 ({self.MODULE})") if self.embedded() else ""
+
     def command(self, args: list):
         tool = self.path()
         if tool is None:
+            if self.embedded():
+                return embedded_tool_command(self.MODULE, args)
             return None
         if tool.suffix.lower() == ".py":
-            return [sys.executable, str(tool), *args]
+            return python_tool_command(tool, args)
         return [str(tool), *args]
+
+
+def frozen_app() -> bool:
+    """PyInstaller 등으로 묶인 앱인가."""
+    return bool(getattr(sys, "frozen", False))
+
+
+def python_tool_command(script: Path, args: list) -> list:
+    """.py 변환기를 돌릴 명령. 묶인 앱의 sys.executable 은 Writer 자신이라 --run-tool 로 부른다."""
+    if frozen_app():
+        return [sys.executable, "--run-tool", str(script), *args]
+    return [sys.executable, str(script), *args]
+
+
+def embedded_tool_command(module: str, args: list) -> list:
+    """Writer 에 들어 있는 변환기 모듈을 따로 띄우는 명령(Writer 자신을 --run-tool 로 다시 부른다).
+    같은 프로세스에서 부르지 않는 까닭: 변환기가 sys.exit 를 부르고 전역 상태를 쓰며, 오래 걸리면 창이 멎고,
+    취소할 길이 없다. 별도 프로세스면 이 셋이 모두 풀린다."""
+    if frozen_app():
+        return [sys.executable, "--run-tool", module, *args]
+    return [sys.executable, str(Path(__file__).resolve()), "--run-tool", module, *args]
 
 
 class Ndhmd2typstTool(Ndhmd2htmlTool):
@@ -6804,6 +7055,23 @@ class Hwpx2ndhmdTool(Ndhmd2htmlTool):
 
     SETTING = "tool/hwpx2ndhmd"
     NAMES = ("hwpx2ndhmd", "hwpx2ndhmd.py")
+    MODULE = "hwpx2ndhmd"
+
+
+class Docx2ndhmdTool(Ndhmd2htmlTool):
+    """docx2ndhmd(Word docx → ndhmd 변환기, pandoc 필요) 를 찾는 객체."""
+
+    SETTING = "tool/docx2ndhmd"
+    NAMES = ("docx2ndhmd", "docx2ndhmd.py")
+    MODULE = "docx2ndhmd"
+
+
+class Scriv2ndhmdTool(Ndhmd2htmlTool):
+    """scriv2ndhmd(Scrivener 3 프로젝트 → ndhmd 변환기) 를 찾는 객체."""
+
+    SETTING = "tool/scriv2ndhmd"
+    NAMES = ("scriv2ndhmd", "scriv2ndhmd.py")
+    MODULE = "scriv2ndhmd"
 
 
 def hwpx_detect_inkscape() -> str:
@@ -6874,6 +7142,26 @@ def hwpx_parse_report(raw: str) -> dict:
     if stats.get("ole") and not any("OLE" in w for w in warns):
         warns.append(_T(f"OLE 개체 {stats['ole']}개는 변환하지 못했습니다(자리만 주석으로 남김)."))
     return {"stats": stats, "warnings": warns, "files": files, "log": raw}
+
+
+def plain_tool_report(raw: str, tool: str) -> dict:
+    """docx2ndhmd·scriv2ndhmd 가 표준 오류로 낸 줄을 나눈다. `[도구] 주의: …` 는 확인할 것, 그 밖의
+    `[도구] …` 는 알림(꺼낸 그림 수 등). 앞에 `[도구]` 가 없는 줄은 앞 줄의 이어짐으로 본다(pandoc 의 여러 줄 경고)."""
+    warns, info, last = [], [], None
+    pre = f"[{tool}]"
+    for line in raw.splitlines():
+        t = line.strip()
+        if t.startswith(pre):
+            body = t[len(pre):].strip()
+            if body.startswith("주의:"):
+                warns.append(body[3:].strip())
+                last = warns
+            else:
+                info.append(body)
+                last = info
+        elif t and last:
+            last[-1] += "\n" + t
+    return {"stats": {}, "warnings": warns, "files": [], "info": info, "log": raw}
 
 
 def split_cli_args(text: str) -> list:
@@ -19854,38 +20142,37 @@ class HtmlConvertDialog(QDialog):
         super().done(r)
 
 
-class HwpxImportDialog(QDialog):
-    """hwpx 문서를 ndhmd 원고로 바꾸기 전에 옵션을 고르는 창.
+class ImportDialog(QDialog):
+    """다른 형식의 문서(hwpx·docx·Scrivener)를 ndhmd 원고로 바꾸기 전에 옵션을 고르는 창의 바탕.
 
-    hwpx2ndhmd 의 옵션은 수십 개라, 자주 만지는 것만 첫 탭에 두고 나머지는 탭 뒤로 보낸다.
-    창이 만드는 명령은 아래 한 줄에 그대로 보인다(직접 쓰는 옵션은 고급 탭 맨 아래).
-    마지막으로 쓴 값은 QSettings(hwpx/…)에 남는다.
+    저장 위치(작업공간 바로 아래 / 하위 폴더 / 작업공간 옮기기)·원고 이름·실행 명령 미리 보기·--help·
+    직접 쓰는 옵션·마지막 값 기억은 모두 같고, 옵션 탭만 형식마다 다르다. 하위 클래스는 KIND·TOOL_NAME·
+    TITLE·TOOL_FILTER·DEFAULTS·_KEYS 와 _build_tabs()·args() 를 채운다.
+    마지막으로 쓴 값은 QSettings(<KIND>/…)에 남는다.
     """
 
-    DEFAULTS = dict(
-        headings="auto", table="auto", footnote="ref", endnote="ref", marks=True, linebreaks=False,
-        envinput=True, display=True, dstyle="brackets", preamble=True,
-        imgdir="images", imgsize="auto", imgmax=0.75, imgwidth=r"0.75\linewidth", crop=True,
-        metafmt="pdf", inkscape="", no_inkscape=False, magick="", no_magick=False,
-        geo="none", layout=False, custompkg="", sans="", stylemap="", extra="")
+    KIND = "hwpx"                      # 설정 키(hwpx/…)와 MainWindow 의 `<KIND>_tool` 이름에 쓴다
+    TOOL_NAME = "hwpx2ndhmd"
+    TITLE = "hwpx 들여오기"
+    TOOL_FILTER = "hwpx2ndhmd (hwpx2ndhmd hwpx2ndhmd.py hwpx2ndhmd.exe);;모든 파일 (*)"
+    DEFAULTS = {}
+    _KEYS = ()
 
-    def __init__(self, window: "MainWindow", hwpx: Path, out_dir: Path):
+    def __init__(self, window: "MainWindow", src: Path, out_dir: Path):
         super().__init__(window)
         self._win = window
-        self._hwpx = hwpx
+        self._src = src
         self._runner = None
         self._st = window._settings
-        self.setWindowTitle("hwpx 들여오기")
+        self.setWindowTitle(self.TITLE)
         self.resize(720, 560)
         lay = QVBoxLayout(self)
-        head = QLabel(f"<b>{_html.escape(hwpx.name)}</b>")
-        head.setToolTip(str(hwpx))
+        head = QLabel(f"<b>{_html.escape(src.name)}</b>")
+        head.setToolTip(str(src))
         lay.addWidget(head)
         self.tabs = QTabWidget()
         lay.addWidget(self.tabs, 1)
-        self._build_basic(out_dir)
-        self._build_picture()
-        self._build_advanced()
+        self._build_tabs(out_dir)
 
         lay.addWidget(QLabel("실행할 명령"))
         self.preview = QPlainTextEdit()
@@ -19911,10 +20198,44 @@ class HwpxImportDialog(QDialog):
         row.addWidget(box)
         lay.addLayout(row)
 
+        for i in range(self.tabs.count()):
+            f = self.tabs.widget(i).layout()
+            # macOS 기본값은 칸을 '권장 크기'로만 두어 안내문이 좁게 여러 줄로 접히고 잘린다 → 칸을 넓힌다
+            f.setFieldGrowthPolicy(QFormLayout.AllNonFixedFieldsGrow)
+            f.setVerticalSpacing(8)
+
         self._load()
         self._wire()
         self._sync_enabled()
         self._refresh()
+
+    def _fit_height(self):
+        """줄바꿈하는 안내문까지 다 보이도록 탭 쪽의 최소 높이를 잡는다(그러지 않으면 줄이 겹치고 잘린다)."""
+        for i in range(self.tabs.count()):
+            page = self.tabs.widget(i)
+            f = page.layout()
+            width = max(400, self.width() - 60)
+            f.invalidate()
+            h = f.totalHeightForWidth(width) if f.hasHeightForWidth() else 0
+            page.setMinimumHeight(max(h, f.totalSizeHint().height()))
+        self.layout().invalidate()
+        self.layout().activate()
+        need = self.layout().totalMinimumSize().height()
+        if self.height() < need:
+            self.resize(self.width(), need)
+
+    def showEvent(self, e):
+        super().showEvent(e)
+        self._fit_height()
+
+    def _build_tabs(self, out_dir: Path):
+        raise NotImplementedError
+
+    def _sync_enabled(self):
+        pass
+
+    def args(self) -> list:
+        raise NotImplementedError
 
     # -- 화면 구성 ------------------------------------------------------------
 
@@ -19934,9 +20255,17 @@ class HwpxImportDialog(QDialog):
         h.addWidget(button)
         return w
 
-    def _build_basic(self, out_dir: Path):
-        page = QWidget()
-        f = QFormLayout(page)
+    @staticmethod
+    def _path_row_label(label, button):
+        w = QWidget()
+        h = QHBoxLayout(w)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.addWidget(label, 1)
+        h.addWidget(button)
+        return w
+
+    def _build_place_rows(self, f, out_dir: Path):
+        """저장 위치·저장 폴더·원고 이름 줄(모든 들여오기 창이 같다)."""
         # 저장 위치: 작업공간 기능은 작업공간 안의 파일만 다루므로, 어디에 둘지를 고르게 한다.
         root = self._win.workspace.root
         self._dirs = {"here": str(root), "sub": str(out_dir), "move": str(out_dir)}
@@ -19949,6 +20278,7 @@ class HwpxImportDialog(QDialog):
         pbox = QWidget()
         pl = QVBoxLayout(pbox)
         pl.setContentsMargins(0, 0, 0, 0)
+        pl.setSpacing(8)
         for k, rb in self.rb_place.items():
             self.grp_place.addButton(rb)
             pl.addWidget(rb)
@@ -19957,11 +20287,256 @@ class HwpxImportDialog(QDialog):
         self.btn_dir = QPushButton("찾아보기…")
         self.btn_dir.clicked.connect(self._pick_dir)
         f.addRow("저장 폴더", self._path_row(self.ed_dir, self.btn_dir))
-        self.ed_name = QLineEdit(self._hwpx.stem + ".md")
+        self.ed_name = QLineEdit(self._src.stem + ".md")
         f.addRow("원고 이름", self.ed_name)
         self.lb_place = QLabel()
         self.lb_place.setWordWrap(True)
         f.addRow("", self.lb_place)
+
+    def _tool_row(self, f):
+        """변환기 위치 줄(찾은 파일 또는 '내장')과 바꾸기 단추."""
+        where = self._tool().where()
+        self.lb_tool = QLabel(where or _T("찾지 못했습니다"))
+        self.lb_tool.setWordWrap(True)
+        b = QPushButton("위치 바꾸기…")
+        b.clicked.connect(self._pick_tool)
+        f.addRow(_T(f"{self.TOOL_NAME} 위치"), self._path_row_label(self.lb_tool, b))
+
+    def _tool(self):
+        return getattr(self._win, self.KIND + "_tool")
+
+    # -- 값 읽고 쓰기 -----------------------------------------------------------
+
+    def _get(self, key):
+        w = getattr(self, dict(self._KEYS)[key])
+        if isinstance(w, QComboBox):
+            return w.currentData()
+        if isinstance(w, QCheckBox):
+            return w.isChecked()
+        if isinstance(w, QDoubleSpinBox):
+            return round(w.value(), 2)
+        if isinstance(w, QSpinBox):
+            return w.value()
+        return w.text().strip()
+
+    def _put(self, key, val):
+        w = getattr(self, dict(self._KEYS)[key])
+        if isinstance(w, QComboBox):
+            i = w.findData(val)
+            w.setCurrentIndex(i if i >= 0 else 0)
+        elif isinstance(w, QCheckBox):
+            w.setChecked(bool(val))
+        elif isinstance(w, QDoubleSpinBox):
+            w.setValue(float(val))
+        elif isinstance(w, QSpinBox):
+            w.setValue(int(val))
+        else:
+            w.setText(str(val))
+
+    def _load(self):
+        for key, _ in self._KEYS:
+            d = self.DEFAULTS[key]
+            if isinstance(d, bool):
+                v = self._st.value(self.KIND + "/" + key, d, type=bool)
+            elif isinstance(d, int):
+                v = self._st.value(self.KIND + "/" + key, d, type=int)
+            elif isinstance(d, float):
+                v = self._st.value(self.KIND + "/" + key, d, type=float)
+            else:
+                v = self._st.value(self.KIND + "/" + key, d, type=str)
+            self._put(key, v)
+        place = self._st.value(self.KIND + "/place", "sub", type=str)
+        self._set_place(place if place in self.rb_place else "sub")
+
+    def _save(self):
+        for key, _ in self._KEYS:
+            self._st.setValue(self.KIND + "/" + key, self._get(key))
+        self._st.setValue(self.KIND + "/place", self._place)
+
+    def _reset(self):
+        for key, _ in self._KEYS:
+            self._put(key, self.DEFAULTS[key])
+        self._set_place("sub")
+
+    # -- 저장 위치 ------------------------------------------------------------
+
+    PLACE_NOTES = {
+        "here": "원고·그림·부속 파일이 작업공간 맨 위에 생깁니다.",
+        "sub": "작업공간 안의 폴더여야 합니다. 목록·검색 등 일부 기능은 불편할 수 있습니다.",
+        "move": "변환 뒤 이 폴더를 새 작업공간으로 엽니다(작업공간 밖도 됩니다)."}
+
+    def place(self) -> str:
+        """'here' 현재 작업공간 바로 아래 · 'sub' 하위 폴더(작업공간 그대로) · 'move' 작업공간을 옮김."""
+        return self._place
+
+    def _set_place(self, place: str):
+        rb = self.rb_place[place]
+        if not rb.isChecked():
+            rb.setChecked(True)
+        self._on_place(place)
+
+    def _on_place(self, place: str):
+        self._place = place
+        here = place == "here"
+        self.ed_dir.blockSignals(True)
+        self.ed_dir.setText(self._dirs[place])
+        self.ed_dir.blockSignals(False)
+        self.ed_dir.setReadOnly(here)
+        self.btn_dir.setEnabled(not here)
+        self.lb_place.setText(_T(self.PLACE_NOTES[place]))
+        self._refresh()
+        if self.isVisible():
+            self._fit_height()
+
+    def _on_dir_edited(self, text):
+        if self._place != "here":
+            self._dirs[self._place] = text
+
+    def _wire(self):
+        for _, name in self._KEYS:
+            w = getattr(self, name)
+            for sig in ("currentIndexChanged", "toggled", "textChanged", "valueChanged"):
+                if hasattr(w, sig):
+                    getattr(w, sig).connect(self._on_change)
+                    break
+        self.ed_dir.textChanged.connect(self._on_dir_edited)
+        self.ed_dir.textChanged.connect(self._on_change)
+        self.ed_name.textChanged.connect(self._on_change)
+        for k, rb in self.rb_place.items():
+            rb.toggled.connect(lambda on, k=k: on and self._on_place(k))
+
+    def _on_change(self, *_):
+        self._sync_enabled()
+        self._refresh()
+
+    # -- 명령 만들기 ----------------------------------------------------------
+
+    def output_path(self) -> Path:
+        name = self.ed_name.text().strip() or (self._src.stem + ".md")
+        if not name.lower().endswith(Workspace.SUFFIXES):
+            name += ".md"
+        return Path(self.ed_dir.text().strip() or ".") / name
+
+    def extra_args(self) -> list:
+        """직접 쓴 옵션. 따옴표가 어긋나면 ValueError."""
+        return split_cli_args(self._get("extra"))
+
+    def command_args(self) -> list:
+        return [*self.args(), *self.extra_args(), str(self._src)]
+
+    def _refresh(self):
+        try:
+            parts = self.command_args()
+        except ValueError as e:
+            self.preview.setPlainText(_T(f"직접 쓰는 옵션을 읽지 못했습니다: {e}"))
+            return
+        tool = self._tool().path()
+        head = shlex.quote(tool.name) if tool else self.TOOL_NAME
+        self.preview.setPlainText(" ".join([head] + [shlex.quote(x) for x in parts]))
+
+    # -- 단추 -----------------------------------------------------------------
+
+    def _pick_dir(self):
+        d = QFileDialog.getExistingDirectory(self, "저장 폴더", self.ed_dir.text() or str(Path.home()))
+        if d:
+            self.ed_dir.setText(d)
+
+    def _pick_exe(self, edit, title):
+        n, _ = QFileDialog.getOpenFileName(self, title, edit.text() or str(Path.home()))
+        if n:
+            edit.setText(n)
+
+    def _pick_tool(self):
+        n, _ = QFileDialog.getOpenFileName(
+            self, _T(f"{self.TOOL_NAME} 위치"), str(Path.home()), self.TOOL_FILTER)
+        if n:
+            self._tool().set_path(Path(n))
+            self.lb_tool.setText(n)
+            self._refresh()
+
+    def _show_help(self):
+        cmd = self._tool().command(["--help"])
+        if cmd is None:
+            QMessageBox.information(self, self.TITLE, _T(f"{self.TOOL_NAME} 를 찾지 못했습니다."))
+            return
+        self.btn_help.setEnabled(False)
+        self._runner = AiRunner(self)
+        self._runner.done.connect(self._help_done)
+        self._runner.start(cmd[0], cmd[1:], None, os.path.dirname(cmd[0]), 30)
+
+    def _help_done(self, ok, out, err):
+        self.btn_help.setEnabled(True)
+        if self._runner is not None:
+            self._runner.deleteLater()
+            self._runner = None
+        ConsoleOutputDialog(self._win, _T(f"{self.TOOL_NAME} 옵션 도움말"),
+                            out.strip() or err or "도움말을 얻지 못했습니다.").show()
+
+    def _accept(self):
+        try:
+            self.extra_args()
+        except ValueError as e:
+            QMessageBox.warning(self, self.TITLE, f"직접 쓰는 옵션을 읽지 못했습니다: {e}")
+            self.tabs.setCurrentWidget(self._extra_page)
+            return
+        out = self.output_path()
+        if self._place != "move" and not self._win.workspace.contains(out.parent):
+            QMessageBox.warning(
+                self, "작업공간 밖입니다",
+                f"원고는 작업공간 안에만 둘 수 있습니다.\n\n작업공간: {self._win.workspace.root}\n"
+                f"저장 폴더: {out.parent}\n\n"
+                "작업공간을 옮기려면 저장 위치에서 ‘새 폴더에 저장하고, 작업공간을 그 폴더로 옮김’을 고르세요.")
+            self.tabs.setCurrentIndex(0)
+            return
+        if out.exists():
+            r = QMessageBox.question(
+                self, self.TITLE, f"{out.name} 이(가) 이미 있습니다. 덮어쓸까요?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+            if r != QMessageBox.Yes:
+                return
+        self._save()
+        self.accept()
+
+    def done(self, r):
+        if self._runner is not None:
+            self._runner.cancel()
+        super().done(r)
+
+
+class HwpxImportDialog(ImportDialog):
+    """hwpx 문서를 ndhmd 원고로 바꾸기 전에 옵션을 고르는 창.
+
+    hwpx2ndhmd 의 옵션은 수십 개라, 자주 만지는 것만 첫 탭에 두고 나머지는 탭 뒤로 보낸다.
+    창이 만드는 명령은 아래 한 줄에 그대로 보인다(직접 쓰는 옵션은 고급 탭 맨 아래).
+    """
+
+    DEFAULTS = dict(
+        headings="auto", table="auto", footnote="ref", endnote="ref", marks=True, linebreaks=False,
+        envinput=True, display=True, dstyle="brackets", preamble=True,
+        imgdir="images", imgsize="auto", imgmax=0.75, imgwidth=r"0.75\linewidth", crop=True,
+        metafmt="pdf", inkscape="", no_inkscape=False, magick="", no_magick=False,
+        geo="none", layout=False, custompkg="", sans="", stylemap="", extra="")
+
+    _KEYS = (
+        ("headings", "cb_headings"), ("table", "cb_table"), ("footnote", "cb_footnote"),
+        ("endnote", "cb_endnote"), ("marks", "ck_marks"), ("linebreaks", "ck_linebreaks"),
+        ("envinput", "ck_envinput"), ("display", "ck_display"), ("dstyle", "cb_dstyle"),
+        ("preamble", "ck_preamble"), ("imgdir", "ed_imgdir"), ("imgsize", "cb_imgsize"),
+        ("imgmax", "sp_imgmax"), ("imgwidth", "ed_imgwidth"), ("crop", "ck_crop"),
+        ("metafmt", "cb_metafmt"), ("inkscape", "ed_inkscape"), ("no_inkscape", "ck_no_inkscape"),
+        ("magick", "ed_magick"), ("no_magick", "ck_no_magick"), ("geo", "cb_geo"),
+        ("layout", "ck_layout"), ("custompkg", "ed_custompkg"), ("sans", "ed_sans"),
+        ("stylemap", "ed_stylemap"), ("extra", "ed_extra"))
+
+    def _build_tabs(self, out_dir: Path):
+        self._build_basic(out_dir)
+        self._build_picture()
+        self._build_advanced()
+
+    def _build_basic(self, out_dir: Path):
+        page = QWidget()
+        f = QFormLayout(page)
+        self._build_place_rows(f, out_dir)
         self.cb_headings = self._combo([
             ("자동 — 개요 스타일, 없으면 번호 머리표로 추정", "auto"),
             ("개요 스타일만", "style"), ("제목을 만들지 않음", "none")])
@@ -20031,8 +20606,7 @@ class HwpxImportDialog(QDialog):
         f.addRow("", self.lb_magick)
         self.ck_no_magick = QCheckBox("ImageMagick 을 쓰지 않음")
         f.addRow("", self.ck_no_magick)
-        tip = QLabel("한글의 WMF·EMF 그림은 TeX 이 읽지 못해 PNG·PDF 로 바꿔야 합니다. "
-                     "경로를 비워 두면 PATH 와 설치 위치에서 찾고, 어느 쪽도 없으면 그림 자리만 주석으로 남습니다.")
+        tip = QLabel("WMF·EMF 그림 변환에 씁니다. 비워 두면 자동으로 찾습니다.")
         tip.setWordWrap(True)
         f.addRow("", tip)
         self.tabs.addTab(page, "그림·도구")
@@ -20064,132 +20638,9 @@ class HwpxImportDialog(QDialog):
         self.ed_extra.setFont(mono)
         self.ed_extra.setPlaceholderText("예: --long-table 0 --heading-threshold 4")
         f.addRow("직접 쓰는 옵션", self.ed_extra)
-        tool = self._win.hwpx_tool.path()
-        self.lb_tool = QLabel(str(tool) if tool else "찾지 못했습니다")
-        self.lb_tool.setWordWrap(True)
-        b3 = QPushButton("위치 바꾸기…")
-        b3.clicked.connect(self._pick_tool)
-        f.addRow("hwpx2ndhmd 위치", self._path_row_label(self.lb_tool, b3))
+        self._tool_row(f)
+        self._extra_page = page
         self.tabs.addTab(page, "고급 옵션")
-
-    @staticmethod
-    def _path_row_label(label, button):
-        w = QWidget()
-        h = QHBoxLayout(w)
-        h.setContentsMargins(0, 0, 0, 0)
-        h.addWidget(label, 1)
-        h.addWidget(button)
-        return w
-
-    # -- 값 읽고 쓰기 -----------------------------------------------------------
-
-    _KEYS = (
-        ("headings", "cb_headings"), ("table", "cb_table"), ("footnote", "cb_footnote"),
-        ("endnote", "cb_endnote"), ("marks", "ck_marks"), ("linebreaks", "ck_linebreaks"),
-        ("envinput", "ck_envinput"), ("display", "ck_display"), ("dstyle", "cb_dstyle"),
-        ("preamble", "ck_preamble"), ("imgdir", "ed_imgdir"), ("imgsize", "cb_imgsize"),
-        ("imgmax", "sp_imgmax"), ("imgwidth", "ed_imgwidth"), ("crop", "ck_crop"),
-        ("metafmt", "cb_metafmt"), ("inkscape", "ed_inkscape"), ("no_inkscape", "ck_no_inkscape"),
-        ("magick", "ed_magick"), ("no_magick", "ck_no_magick"), ("geo", "cb_geo"),
-        ("layout", "ck_layout"), ("custompkg", "ed_custompkg"), ("sans", "ed_sans"),
-        ("stylemap", "ed_stylemap"), ("extra", "ed_extra"))
-
-    def _get(self, key):
-        w = getattr(self, dict(self._KEYS)[key])
-        if isinstance(w, QComboBox):
-            return w.currentData()
-        if isinstance(w, QCheckBox):
-            return w.isChecked()
-        if isinstance(w, QDoubleSpinBox):
-            return round(w.value(), 2)
-        return w.text().strip()
-
-    def _put(self, key, val):
-        w = getattr(self, dict(self._KEYS)[key])
-        if isinstance(w, QComboBox):
-            i = w.findData(val)
-            w.setCurrentIndex(i if i >= 0 else 0)
-        elif isinstance(w, QCheckBox):
-            w.setChecked(bool(val))
-        elif isinstance(w, QDoubleSpinBox):
-            w.setValue(float(val))
-        else:
-            w.setText(str(val))
-
-    def _load(self):
-        for key, _ in self._KEYS:
-            d = self.DEFAULTS[key]
-            if isinstance(d, bool):
-                v = self._st.value("hwpx/" + key, d, type=bool)
-            elif isinstance(d, float):
-                v = self._st.value("hwpx/" + key, d, type=float)
-            else:
-                v = self._st.value("hwpx/" + key, d, type=str)
-            self._put(key, v)
-        place = self._st.value("hwpx/place", "sub", type=str)
-        self._set_place(place if place in self.rb_place else "sub")
-
-    def _save(self):
-        for key, _ in self._KEYS:
-            self._st.setValue("hwpx/" + key, self._get(key))
-        self._st.setValue("hwpx/place", self._place)
-
-    def _reset(self):
-        for key, _ in self._KEYS:
-            self._put(key, self.DEFAULTS[key])
-        self._set_place("sub")
-
-    # -- 저장 위치 ------------------------------------------------------------
-
-    PLACE_NOTES = {
-        "here": "작업공간의 맨 위 폴더에 원고를 만듭니다. 그림 폴더와 .envs.tex·서체 보고서도 그 자리에 생기므로 "
-                "작업공간이 어수선해질 수 있습니다.",
-        "sub": "작업공간 안의 폴더여야 합니다. 그림·환경 정의(.envs.tex)·서체 보고서도 이 폴더에 생깁니다. "
-               "작업공간은 바뀌지 않지만, 하위 폴더의 원고는 작업공간의 일부 기능(목록·검색 등)에서 불편할 수 있습니다.",
-        "move": "작업공간 밖이어도 됩니다(없으면 만듭니다). 변환이 끝나면 이 폴더를 새 작업공간으로 엽니다. "
-                "지금의 작업공간은 [파일] ▸ 작업공간 이력에서 다시 열 수 있습니다."}
-
-    def place(self) -> str:
-        """'here' 현재 작업공간 바로 아래 · 'sub' 하위 폴더(작업공간 그대로) · 'move' 작업공간을 옮김."""
-        return self._place
-
-    def _set_place(self, place: str):
-        rb = self.rb_place[place]
-        if not rb.isChecked():
-            rb.setChecked(True)
-        self._on_place(place)
-
-    def _on_place(self, place: str):
-        self._place = place
-        here = place == "here"
-        self.ed_dir.blockSignals(True)
-        self.ed_dir.setText(self._dirs[place])
-        self.ed_dir.blockSignals(False)
-        self.ed_dir.setReadOnly(here)
-        self.btn_dir.setEnabled(not here)
-        self.lb_place.setText(_T(self.PLACE_NOTES[place]))
-        self._refresh()
-
-    def _on_dir_edited(self, text):
-        if self._place != "here":
-            self._dirs[self._place] = text
-
-    def _wire(self):
-        for _, name in self._KEYS:
-            w = getattr(self, name)
-            for sig in ("currentIndexChanged", "toggled", "textChanged", "valueChanged"):
-                if hasattr(w, sig):
-                    getattr(w, sig).connect(self._on_change)
-                    break
-        self.ed_dir.textChanged.connect(self._on_dir_edited)
-        self.ed_dir.textChanged.connect(self._on_change)
-        self.ed_name.textChanged.connect(self._on_change)
-        for k, rb in self.rb_place.items():
-            rb.toggled.connect(lambda on, k=k: on and self._on_place(k))
-
-    def _on_change(self, *_):
-        self._sync_enabled()
-        self._refresh()
 
     def _sync_enabled(self):
         atend = self._get("footnote") == "atend"
@@ -20204,14 +20655,6 @@ class HwpxImportDialog(QDialog):
         self.lb_inkscape.setText(f"자동으로 찾음: {ink}" if ink else "자동으로 찾지 못했습니다 (설치하지 않았다면 비워 두세요)")
         mg = hwpx_detect_magick()
         self.lb_magick.setText(f"자동으로 찾음: {mg}" if mg else "자동으로 찾지 못했습니다 (설치하지 않았다면 비워 두세요)")
-
-    # -- 명령 만들기 ----------------------------------------------------------
-
-    def output_path(self) -> Path:
-        name = self.ed_name.text().strip() or (self._hwpx.stem + ".md")
-        if not name.lower().endswith(Workspace.SUFFIXES):
-            name += ".md"
-        return Path(self.ed_dir.text().strip() or ".") / name
 
     def args(self) -> list:
         """변환기에 줄 옵션(입력 파일 앞). 기본값과 같은 것은 적지 않는다."""
@@ -20272,107 +20715,109 @@ class HwpxImportDialog(QDialog):
             a += ["--style-map", g("stylemap")]
         return a
 
-    def extra_args(self) -> list:
-        """직접 쓴 옵션. 따옴표가 어긋나면 ValueError."""
-        return split_cli_args(self._get("extra"))
-
-    def command_args(self) -> list:
-        return [*self.args(), *self.extra_args(), str(self._hwpx)]
-
-    def _refresh(self):
-        try:
-            parts = self.command_args()
-        except ValueError as e:
-            self.preview.setPlainText(_T(f"직접 쓰는 옵션을 읽지 못했습니다: {e}"))
-            return
-        tool = self._win.hwpx_tool.path()
-        head = shlex.quote(tool.name) if tool else "hwpx2ndhmd"
-        self.preview.setPlainText(" ".join([head] + [shlex.quote(x) for x in parts]))
-
-    # -- 단추 -----------------------------------------------------------------
-
-    def _pick_dir(self):
-        d = QFileDialog.getExistingDirectory(self, "저장 폴더", self.ed_dir.text() or str(Path.home()))
-        if d:
-            self.ed_dir.setText(d)
-
-    def _pick_exe(self, edit, title):
-        n, _ = QFileDialog.getOpenFileName(self, title, edit.text() or str(Path.home()))
-        if n:
-            edit.setText(n)
-
     def _pick_stylemap(self):
         n, _ = QFileDialog.getOpenFileName(
-            self, "스타일→환경 JSON", self.ed_stylemap.text() or str(self._hwpx.parent),
+            self, "스타일→환경 JSON", self.ed_stylemap.text() or str(self._src.parent),
             "JSON (*.json);;모든 파일 (*)")
         if n:
             self.ed_stylemap.setText(n)
 
-    def _pick_tool(self):
-        n, _ = QFileDialog.getOpenFileName(
-            self, "hwpx2ndhmd 위치", str(Path.home()),
-            "hwpx2ndhmd (hwpx2ndhmd hwpx2ndhmd.py hwpx2ndhmd.exe);;모든 파일 (*)")
-        if n:
-            self._win.hwpx_tool.set_path(Path(n))
-            self.lb_tool.setText(n)
-            self._refresh()
 
-    def _show_help(self):
-        cmd = self._win.hwpx_tool.command(["--help"])
-        if cmd is None:
-            QMessageBox.information(self, "hwpx 들여오기", "hwpx2ndhmd 를 찾지 못했습니다.")
-            return
-        self.btn_help.setEnabled(False)
-        self._runner = AiRunner(self)
-        self._runner.done.connect(self._help_done)
-        self._runner.start(cmd[0], cmd[1:], None, os.path.dirname(cmd[0]), 30)
+class ScrivPickDialog(QDialog):
+    """Scrivener 프로젝트(.scriv) 고르기. macOS 는 .scriv 를 '패키지'로 보아 폴더 대화상자에서 회색으로 만들므로,
+    경로를 직접 적거나 붙여 넣거나 Finder 에서 끌어다 놓을 수 있게 하고, 찾아보기는 두 가지(폴더·.scrivx 파일)를 준다."""
 
-    def _help_done(self, ok, out, err):
-        self.btn_help.setEnabled(True)
-        if self._runner is not None:
-            self._runner.deleteLater()
-            self._runner = None
-        ConsoleOutputDialog(self._win, "hwpx2ndhmd 옵션 도움말",
-                            out.strip() or err or "도움말을 얻지 못했습니다.").show()
+    def __init__(self, parent, start: str):
+        super().__init__(parent)
+        self.setWindowTitle(_T("Scrivener 프로젝트 고르기"))
+        self.setAcceptDrops(True)
+        self._start = start
+        lay = QVBoxLayout(self)
+        lay.addWidget(QLabel(_T("프로젝트 경로(.scriv 폴더, 또는 그 안의 .scrivx 파일)를 적거나 붙여 넣거나, Finder·탐색기에서 이 창으로 끌어다 놓으세요.")))
+        row = QHBoxLayout()
+        self.ed = QLineEdit()
+        self.ed.setPlaceholderText("/…/내 책.scriv")
+        row.addWidget(self.ed, 1)
+        b1 = QPushButton(_T("폴더 찾기…"))
+        b2 = QPushButton(_T(".scrivx 파일 찾기…"))
+        b1.clicked.connect(self._browse_dir)
+        b2.clicked.connect(self._browse_file)
+        row.addWidget(b1)
+        row.addWidget(b2)
+        lay.addLayout(row)
+        self.msg = QLabel("")
+        lay.addWidget(self.msg)
+        bb = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        bb.accepted.connect(self._ok)
+        bb.rejected.connect(self.reject)
+        lay.addWidget(bb)
+        self.resize(640, self.sizeHint().height())
+        self._result = None
 
-    def _accept(self):
-        try:
-            self.extra_args()
-        except ValueError as e:
-            QMessageBox.warning(self, "hwpx 들여오기", f"직접 쓰는 옵션을 읽지 못했습니다: {e}")
-            self.tabs.setCurrentIndex(2)
+    @staticmethod
+    def resolve(text: str):
+        """입력(경로·file:// 주소·따옴표·~)에서 .scrivx 가 든 프로젝트 폴더를 찾는다. 못 찾으면 None."""
+        t = (text or "").strip().strip("'\"")
+        if t.startswith("file://"):
+            from urllib.parse import unquote, urlparse
+            t = unquote(urlparse(t).path)
+            if os.name == "nt" and len(t) > 2 and t[0] == "/" and t[2] == ":":
+                t = t[1:]
+        if not t:
+            return None
+        pth = Path(t).expanduser()
+        if pth.is_file() and pth.suffix.lower() == ".scrivx":
+            pth = pth.parent
+        if pth.is_dir() and any(pth.glob("*.scrivx")):
+            return pth
+        return None
+
+    def _set(self, text):
+        self.ed.setText(text)
+
+    def _browse_dir(self):
+        fd = QFileDialog(self, _T("Scrivener 프로젝트 폴더"), self._start)
+        fd.setFileMode(QFileDialog.Directory)
+        fd.setOption(QFileDialog.ShowDirsOnly, True)
+        fd.setOption(QFileDialog.DontUseNativeDialog, True)
+        if fd.exec() == QDialog.Accepted and fd.selectedFiles():
+            self._set(fd.selectedFiles()[0])
+
+    def _browse_file(self):
+        name, _ = QFileDialog.getOpenFileName(self, _T(".scrivx 파일 찾기"), self._start, "Scrivener (*.scrivx)")
+        if name:
+            self._set(name)
+
+    def dragEnterEvent(self, e):
+        if e.mimeData().hasUrls() or e.mimeData().hasText():
+            e.acceptProposedAction()
+
+    def dropEvent(self, e):
+        md = e.mimeData()
+        if md.hasUrls() and md.urls():
+            self._set(md.urls()[0].toLocalFile())
+        elif md.hasText():
+            self._set(md.text().strip().splitlines()[0])
+
+    def _ok(self):
+        r = self.resolve(self.ed.text())
+        if r is None:
+            self.msg.setText(_T("Scrivener 프로젝트가 아닙니다 — .scrivx 가 든 .scriv 폴더여야 합니다."))
             return
-        out = self.output_path()
-        if self._place != "move" and not self._win.workspace.contains(out.parent):
-            QMessageBox.warning(
-                self, "작업공간 밖입니다",
-                f"원고는 작업공간 안에만 둘 수 있습니다.\n\n작업공간: {self._win.workspace.root}\n"
-                f"저장 폴더: {out.parent}\n\n"
-                "작업공간을 옮기려면 저장 위치에서 ‘새 폴더에 저장하고, 작업공간을 그 폴더로 옮김’을 고르세요.")
-            self.tabs.setCurrentIndex(0)
-            return
-        if out.exists():
-            r = QMessageBox.question(
-                self, "hwpx 들여오기", f"{out.name} 이(가) 이미 있습니다. 덮어쓸까요?",
-                QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
-            if r != QMessageBox.Yes:
-                return
-        self._save()
+        self._result = r
         self.accept()
 
-    def done(self, r):
-        if self._runner is not None:
-            self._runner.cancel()
-        super().done(r)
+    def chosen(self):
+        return self._result
 
 
-class HwpxResultDialog(QDialog):
-    """hwpx 들여오기가 끝난 뒤의 결과: 만든 것, 확인할 것(경고), 전체 기록."""
+class ImportResultDialog(QDialog):
+    """들여오기가 끝난 뒤의 결과: 만든 것, 확인할 것(경고), 알림, 전체 기록."""
 
     def __init__(self, window: "MainWindow", md: Path, report: dict, made: list, note: str = "",
-                 can_open: bool = True):
+                 can_open: bool = True, title: str = "hwpx 들여오기 결과"):
         super().__init__(window)
-        self.setWindowTitle("hwpx 들여오기 결과")
+        self.setWindowTitle(title)
         self.resize(720, 520)
         self._dir = md.parent
         lay = QVBoxLayout(self)
@@ -20388,6 +20833,7 @@ class HwpxResultDialog(QDialog):
         lay.addWidget(verdict)
         stats = report["stats"]
         counts = [f"{_T(label)} {stats[k]}" for k, label in HWPX_STAT_LABELS if stats.get(k)]
+        counts += [_T(x) for x in report.get("info", [])]
         if counts:
             c = QLabel(" · ".join(counts))
             c.setWordWrap(True)
@@ -20429,6 +20875,179 @@ class HwpxResultDialog(QDialog):
         b_close.clicked.connect(self.reject)
         row.addWidget(b_close)
         lay.addLayout(row)
+
+
+HwpxResultDialog = ImportResultDialog          # 옛 이름
+
+
+class MediaImportDialog(ImportDialog):
+    """docx·Scrivener 들여오기 창의 공통 부분: 그림은 '<원고 이름>_media' 폴더에 꺼낸다."""
+
+    PLACE_NOTES = dict(ImportDialog.PLACE_NOTES, here="원고와 그림 폴더(…_media)가 작업공간 맨 위에 생깁니다.")
+
+    def _build_tabs(self, out_dir: Path):
+        self._build_basic(out_dir)
+        self._build_advanced()
+
+    def _add_extra(self, f, example: str):
+        self.ed_extra = QLineEdit()
+        mono = QFont("monospace")
+        mono.setStyleHint(QFont.Monospace)
+        self.ed_extra.setFont(mono)
+        self.ed_extra.setPlaceholderText(example)
+        f.addRow("직접 쓰는 옵션", self.ed_extra)
+
+
+class DocxImportDialog(MediaImportDialog):
+    """Word 문서(.docx)를 ndhmd 원고로. docx2ndhmd 는 pandoc 으로 읽고, 표는 docx2tblr 로 tabularray 로도 낸다."""
+
+    KIND = "docx"
+    TOOL_NAME = "docx2ndhmd"
+    TITLE = "docx 들여오기"
+    TOOL_FILTER = "docx2ndhmd (docx2ndhmd docx2ndhmd.py docx2ndhmd.exe);;모든 파일 (*)"
+    DEFAULTS = dict(headings="auto", table="auto", keepuni=False, cls="oblivoir", longrows=30, authors="", extra="")
+    _KEYS = (("headings", "cb_headings"), ("table", "cb_table"), ("keepuni", "ck_keepuni"),
+             ("cls", "ed_cls"), ("longrows", "sp_longrows"), ("authors", "ed_authors"), ("extra", "ed_extra"))
+
+    def _build_basic(self, out_dir: Path):
+        page = QWidget()
+        f = QFormLayout(page)
+        self._build_place_rows(f, out_dir)
+        self.cb_headings = self._combo([
+            ("자동 — 제목 스타일, 없으면 굵은 번호 문단으로 추정", "auto"), ("제목 스타일만", "style")])
+        f.addRow("제목", self.cb_headings)
+        self.cb_table = self._combo([
+            ("자동 — 보통 표는 마크다운 표, 복잡한 표만 tabularray", "auto"),
+            ("모두 마크다운 표", "pipe"),
+            ("모두 tabularray — 테두리·바탕색·병합·열 너비를 살림", "tblr")])
+        f.addRow("표", self.cb_table)
+        tip = QLabel("테두리·바탕색·병합이 중요하면 ‘모두 tabularray’를 고르세요.")
+        tip.setWordWrap(True)
+        f.addRow("", tip)
+        self.ck_keepuni = QCheckBox("본문의 그리스 문자를 수식으로 바꾸지 않고 그대로 둠")
+        f.addRow("", self.ck_keepuni)
+        self.tabs.addTab(page, "기본 옵션")
+
+    def _build_advanced(self):
+        page = QWidget()
+        f = QFormLayout(page)
+        self.ed_cls = QLineEdit()
+        self.ed_cls.setPlaceholderText("oblivoir")
+        f.addRow("문서 클래스", self.ed_cls)
+        self.sp_longrows = QSpinBox()
+        self.sp_longrows.setRange(0, 9999)
+        self.sp_longrows.setSpecialValueText(_T("쓰지 않음"))
+        f.addRow("긴 표로 볼 행 수", self.sp_longrows)
+        self.ed_authors = QLineEdit()
+        self.ed_authors.setPlaceholderText("예: 필자, 발표자  (쉼표로 구분)")
+        f.addRow("저자·날짜로 볼 스타일", self.ed_authors)
+        self._add_extra(f, "예: --headings style")
+        self._tool_row(f)
+        pd = shutil.which("pandoc")
+        lb = QLabel(pd or _T("찾지 못했습니다"))
+        lb.setWordWrap(True)
+        f.addRow("pandoc", lb)
+        self._extra_page = page
+        self.tabs.addTab(page, "고급 옵션")
+
+    def args(self) -> list:
+        g = self._get
+        a = ["-o", str(self.output_path())]
+        if g("headings") != "auto":
+            a += ["--headings", g("headings")]
+        if g("table") != "auto":
+            a += ["--table", g("table")]
+        if g("keepuni"):
+            a.append("--keep-unicode")
+        if g("cls") and g("cls") != self.DEFAULTS["cls"]:
+            a += ["--class", g("cls")]
+        if g("longrows") != self.DEFAULTS["longrows"]:
+            a += ["--long-table-rows", str(g("longrows"))]
+        for name in [x.strip() for x in g("authors").split(",") if x.strip()]:
+            a += ["--author-style", name]
+        return a
+
+
+class ScrivImportDialog(MediaImportDialog):
+    """Scrivener 3 프로젝트(.scriv, MultiMarkdown 원고)를 ndhmd 원고로. scriv2ndhmd 는 RTF 서식을 읽지 않는다."""
+
+    KIND = "scriv"
+    TOOL_NAME = "scriv2ndhmd"
+    TITLE = "Scrivener 들여오기"
+    TOOL_FILTER = "scriv2ndhmd (scriv2ndhmd scriv2ndhmd.py scriv2ndhmd.exe);;모든 파일 (*)"
+    DEFAULTS = dict(title="", titles=True, styles="strip", paragraphs="auto", all=False, cls="oblivoir", extra="")
+    _KEYS = (("title", "ed_title"), ("titles", "ck_titles"), ("styles", "cb_styles"),
+             ("paragraphs", "cb_paragraphs"), ("all", "ck_all"),
+             ("cls", "ed_cls"), ("extra", "ed_extra"))
+
+    def _build_basic(self, out_dir: Path):
+        page = QWidget()
+        f = QFormLayout(page)
+        self._build_place_rows(f, out_dir)
+        self.ed_title = QLineEdit()
+        self.ed_title.setPlaceholderText(self._src.stem)
+        f.addRow("문서 제목", self.ed_title)
+        self.ck_titles = QCheckBox("바인더의 문서 제목을 깊이에 맞는 # 제목으로 넣기")
+        f.addRow("", self.ck_titles)
+        self.cb_styles = self._combo([
+            ("지움 — 스타일 표식을 없앰 (타이핑한 글자 그대로)", "strip"),
+            ("옮김 — 제목·인용·가운데·굵게·기울임 등을 ndhmd 로", "trans"),
+            ("남김 — 스타일 표식을 HTML 주석으로 남김", "keep")])
+        f.addRow("스타일", self.cb_styles)
+        self.cb_paragraphs = self._combo([
+            ("자동 — 빈 줄을 거의 안 쓴 문서에만 빈 줄을 넣음", "auto"),
+            ("늘 — 문단 사이에 빈 줄을 넣음", "blank"),
+            ("그대로 — 빈 줄을 넣지 않음", "keep")])
+        f.addRow("문단 구분", self.cb_paragraphs)
+        self.ck_all = QCheckBox("컴파일에서 뺀 문서도 넣기")
+        f.addRow("", self.ck_all)
+        tip = QLabel("Scrivener 3 의 MultiMarkdown 원고용. RTF 서식(글꼴·색)은 읽지 않습니다.")
+        tip.setWordWrap(True)
+        f.addRow("", tip)
+        self.tabs.addTab(page, "기본 옵션")
+
+    def _build_advanced(self):
+        page = QWidget()
+        f = QFormLayout(page)
+        self.ed_cls = QLineEdit()
+        self.ed_cls.setPlaceholderText("oblivoir")
+        f.addRow("문서 클래스", self.ed_cls)
+        self._add_extra(f, "예: --no-titles")
+        self._tool_row(f)
+        pt = shutil.which("pdftotext")
+        lb = QLabel(pt or _T("찾지 못했습니다 (LaTeXiT 수식을 되살리려면 poppler 가 필요합니다)"))
+        lb.setWordWrap(True)
+        f.addRow("pdftotext", lb)
+        self._extra_page = page
+        self.tabs.addTab(page, "고급 옵션")
+
+    def args(self) -> list:
+        g = self._get
+        a = ["-o", str(self.output_path())]
+        if g("title"):
+            a += ["--title", g("title")]
+        if g("cls") and g("cls") != self.DEFAULTS["cls"]:
+            a += ["--class", g("cls")]
+        if not g("titles"):
+            a.append("--no-titles")
+        if g("styles") != "strip":
+            a += ["--styles", g("styles")]
+        if g("paragraphs") != "auto":
+            a += ["--paragraphs", g("paragraphs")]
+        if g("all"):
+            a.append("--all")
+        return a
+
+
+#: 들여오기 형식 → 창과 이름. MainWindow 가 이 표로 같은 흐름(고르기 → 옵션 창 → 변환 → 결과 창)을 돈다.
+IMPORT_KINDS = {
+    "hwpx": dict(title="hwpx 들여오기", tool="hwpx2ndhmd", dialog=HwpxImportDialog, folder=False,
+                 pick="한글 문서 (*.hwpx);;모든 파일 (*)"),
+    "docx": dict(title="docx 들여오기", tool="docx2ndhmd", dialog=DocxImportDialog, folder=False,
+                 pick="Word 문서 (*.docx);;모든 파일 (*)"),
+    "scriv": dict(title="Scrivener 들여오기", tool="scriv2ndhmd", dialog=ScrivImportDialog, folder=True,
+                  pick="Scrivener 프로젝트(.scriv) 폴더"),
+}
 
 
 class ExtToolSettingsDialog(QDialog):
@@ -20974,6 +21593,9 @@ class MainWindow(QMainWindow):
         self.typst_tool = Ndhmd2typstTool(self._settings, self.tool)
         self._typst_proc = None
         self.hwpx_tool = Hwpx2ndhmdTool(self._settings, self.tool)
+        self.docx_tool = Docx2ndhmdTool(self._settings, self.tool)
+        self.scriv_tool = Scriv2ndhmdTool(self._settings, self.tool)
+        self._hwpx_kind = "hwpx"           # 지금 돌리는 들여오기 형식(hwpx·docx·scriv). 상태 이름은 hwpx 때의 것을 그대로 쓴다
         self._hwpx_proc = None
         self._hwpx_prog = None
         self._hwpx_cancelled = False
@@ -21186,6 +21808,8 @@ class MainWindow(QMainWindow):
         act(m, "들여오기(&I)…", None, self.import_file)
         other_menu = m.addMenu("다른 형식에서 들여오기(&X)")
         act(other_menu, "한글 문서(.hwpx)…", None, self.import_hwpx)
+        act(other_menu, "Word 문서(.docx)…", None, self.import_docx)
+        act(other_menu, "Scrivener 프로젝트(.scriv)…", None, self.import_scriv)
         act(m, "저장(&S)", QKeySequence.Save, self.save_file)
         act(m, "다른 이름으로 저장(&A)…", "Ctrl+Shift+S", self.save_file_as)
         m.addSeparator()
@@ -21217,6 +21841,7 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         act(m, "줄 지우기", "Ctrl+Shift+Backspace", self._delete_lines)
         act(m, "커서에서 줄 끝까지 지우기", "Ctrl+Shift+Delete", self._delete_to_line_end)
+        act(m, "주석 처리/풀기(&/)", "Ctrl+/", self._toggle_comment)
         m.addSeparator()
         act(m, "찾기(&F)…", QKeySequence.Find, lambda: self.open_find(False, False))
         act(m, "바꾸기(&R)…", QKeySequence.Replace, lambda: self.open_find(True, False))
@@ -21261,6 +21886,7 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         act(m, "글머리 기호 목록으로", "Ctrl+Alt+L", lambda: self._transform(SelectionTransform.to_bullet_list))
         act(m, "번호 매긴 목록으로", "Ctrl+Alt+N", lambda: self._transform(SelectionTransform.to_numbered_list))
+        act(m, "탭 나열을 표로…", None, self._tabs_to_table)
         act(m, "코드펜스로 감싸기", "Ctrl+Alt+K", lambda: self._transform(SelectionTransform.to_code_fence))
         act(m, "인용문으로 감싸기", "Ctrl+Alt+Q", lambda: self._transform(SelectionTransform.to_blockquote))
         act(m, "환경으로 감싸기(&V)…", "Ctrl+Alt+E", self.wrap_in_environment)
@@ -23128,6 +23754,36 @@ class MainWindow(QMainWindow):
         fw = QApplication.focusWidget()
         return (fw is not None and fw is not self.editor
                 and isinstance(fw, (QLineEdit, QPlainTextEdit, QTextEdit)))
+
+    def _tabs_to_table(self):
+        if self._editing_elsewhere() or self.editor.isReadOnly():
+            return
+        found = self.editor.tabbed_block()
+        if found is None:
+            self.statusBar().showMessage(_T("표로 만들 줄을 찾지 못했습니다(탭으로 칸을 나눈 줄이 필요합니다)."), 5000)
+            return
+        first, last, rows = found
+        box = QMessageBox(self)
+        box.setWindowTitle(_T("탭 나열을 표로"))
+        box.setText(_T(f"{len(rows)}행 {len(rows[0])}열의 표를 만듭니다."))
+        plain = box.addButton(_T("머리행 없이"), QMessageBox.AcceptRole)
+        head = box.addButton(_T("첫 줄을 머리행으로"), QMessageBox.AcceptRole)
+        box.addButton(_T("취소"), QMessageBox.RejectRole)
+        box.setDefaultButton(plain)
+        box.exec()
+        if box.clickedButton() not in (plain, head):
+            return
+        self.editor.replace_with_table(first, last, self.editor.tabbed_table(rows, box.clickedButton() is head))
+
+    def _toggle_comment(self):
+        if self._editing_elsewhere() or self.editor.isReadOnly():
+            return
+        msg = {"on": "주석 처리했습니다.", "off": "주석을 풀었습니다.",
+               "nested": "안에 이미 주석이 있어 묶지 않았습니다(HTML 주석은 겹칠 수 없습니다).",
+               "meta": "front matter 안에서는 HTML 주석을 쓸 수 없습니다(YAML 은 # 을 씁니다)."}.get(
+                   self.editor.toggle_comment())
+        if msg:
+            self.statusBar().showMessage(_T(msg), 4000)
 
     def _delete_lines(self):
         if not self._editing_elsewhere():
@@ -25148,69 +25804,108 @@ class MainWindow(QMainWindow):
 
     # -- hwpx 들여오기 (hwpx2ndhmd) -------------------------------------------------
 
-    def _ensure_hwpx_tool(self) -> bool:
-        if self.hwpx_tool.path() is not None:
+    def _ensure_import_tool(self, kind: str) -> bool:
+        tool = getattr(self, kind + "_tool")
+        name = IMPORT_KINDS[kind]["tool"]
+        if tool.available():
             return True
         QMessageBox.information(
-            self, "hwpx2ndhmd 를 찾지 못했습니다",
-            "PATH 와 ndhmd4tex 가 있는 폴더에 hwpx2ndhmd 가 없습니다. 위치를 지정해 주세요.")
-        name, _ = QFileDialog.getOpenFileName(
-            self, "hwpx2ndhmd 위치", str(Path.home()),
-            "hwpx2ndhmd (hwpx2ndhmd hwpx2ndhmd.py hwpx2ndhmd.exe);;모든 파일 (*)")
-        if not name:
+            self, f"{name} 를 찾지 못했습니다",
+            f"PATH 와 ndhmd4tex 가 있는 폴더에 {name} 가 없습니다. 위치를 지정해 주세요.")
+        n, _ = QFileDialog.getOpenFileName(
+            self, f"{name} 위치", str(Path.home()),
+            f"{name} ({name} {name}.py {name}.exe);;모든 파일 (*)")
+        if not n:
             return False
-        self.hwpx_tool.set_path(Path(name))
+        tool.set_path(Path(n))
         return True
 
     def import_hwpx(self):
-        """[파일] ▸ 다른 형식에서 들여오기 ▸ 한글 문서(.hwpx).
+        """[파일] ▸ 다른 형식에서 들여오기 ▸ 한글 문서(.hwpx)."""
+        self._import_doc("hwpx")
 
-        hwpx 는 어디에 있어도 된다(작업공간 밖이 흔하다) — 읽기만 한다. 변환 결과(원고·그림·
-        환경 정의 등)는 작업공간 안의 새 폴더에 만든다."""
+    def import_docx(self):
+        """[파일] ▸ 다른 형식에서 들여오기 ▸ Word 문서(.docx)."""
+        self._import_doc("docx")
+
+    def import_scriv(self):
+        """[파일] ▸ 다른 형식에서 들여오기 ▸ Scrivener 프로젝트(.scriv)."""
+        self._import_doc("scriv")
+
+    def _import_doc(self, kind: str):
+        """다른 형식의 문서 하나를 ndhmd 원고로 들여온다.
+
+        원본(hwpx·docx 파일, .scriv 폴더)은 어디에 있어도 된다(작업공간 밖이 흔하다) — 읽기만 한다.
+        변환 결과(원고·그림 등)는 옵션 창의 '저장 위치'가 정한 곳에 만든다."""
+        k = IMPORT_KINDS[kind]
         if not self._require_workspace():
             return
         if self._hwpx_proc is not None:
-            QMessageBox.information(self, "hwpx 들여오기", "이미 변환 중입니다.")
+            QMessageBox.information(self, k["title"], "이미 변환 중입니다.")
             return
-        if not self._ensure_hwpx_tool():
+        if kind == "docx" and shutil.which("pandoc") is None:
+            QMessageBox.information(
+                self, "pandoc 이 필요합니다",
+                "docx 를 읽으려면 pandoc 이 필요한데 찾지 못했습니다. https://pandoc.org 에서 설치한 뒤 다시 시도하세요.\n\n"
+                "설치했는데도 이 안내가 나오면 환경설정의 'ndhmd PATH' 에 pandoc 이 있는 폴더를 적어 주세요.")
+            return
+        if not self._ensure_import_tool(kind):
             return
         st = self._settings
-        start = st.value("hwpx/last_dir", "", type=str)
+        start = st.value(kind + "/last_dir", "", type=str)
         if not start or not Path(start).is_dir():
             start = str(Path.home())
-        name, _ = QFileDialog.getOpenFileName(
-            self, "hwpx 들여오기", start, "한글 문서 (*.hwpx);;모든 파일 (*)")
+        if k["folder"]:
+            pd = ScrivPickDialog(self, start)         # macOS 폴더 대화상자는 .scriv(패키지)를 회색으로 만든다
+            name = str(pd.chosen()) if pd.exec() == QDialog.Accepted and pd.chosen() else ""
+        else:
+            name, _ = QFileDialog.getOpenFileName(self, k["title"], start, k["pick"])
         if not name:
             return
-        hwpx = Path(name)
-        st.setValue("hwpx/last_dir", str(hwpx.parent))
-        dlg = HwpxImportDialog(self, hwpx, self.workspace.root / hwpx.stem)
+        src = Path(name)
+        if kind == "scriv" and not list(src.glob("*.scrivx")):
+            QMessageBox.warning(
+                self, k["title"],
+                f"Scrivener 프로젝트가 아닙니다(.scrivx 가 없습니다): {src}\n"
+                ".scriv 로 끝나는 프로젝트 폴더를 골라 주세요.")
+            return
+        st.setValue(kind + "/last_dir", str(src.parent))
+        dlg = k["dialog"](self, src, self.workspace.root / src.stem)
         if dlg.exec() != QDialog.Accepted:
             return
         self._hwpx_place = dlg.place()
-        self._start_hwpx(hwpx, dlg.output_path(), dlg.command_args())
+        self._start_import(kind, src, dlg.output_path(), dlg.command_args())
 
     def _start_hwpx(self, hwpx: Path, md: Path, args: list):
+        self._start_import("hwpx", hwpx, md, args)
+
+    def _start_import(self, kind: str, hwpx: Path, md: Path, args: list):
         """변환기를 띄운다. QProcess 의 파이프 대신 subprocess.Popen + 로그 파일을 쓴다: 변환기가 부른
         하위 프로그램(Inkscape·magick)이 파이프를 붙들어도 '프로세스가 끝났는지'는 파이프와 상관없이
         poll() 로 알 수 있고, 출력은 파일에서 읽는다."""
         from PySide6.QtWidgets import QProgressDialog
         import tempfile
-        cmd = self.hwpx_tool.command(args)
+        info = IMPORT_KINDS[kind]
+        cmd = getattr(self, kind + "_tool").command(args)
         if cmd is None:
             return
+        self._hwpx_kind = kind
         try:
             md.parent.mkdir(parents=True, exist_ok=True)
         except OSError as e:
-            QMessageBox.warning(self, "hwpx 들여오기", f"저장 폴더를 만들지 못했습니다: {e}")
+            QMessageBox.warning(self, info["title"], f"저장 폴더를 만들지 못했습니다: {e}")
             return
         env = os.environ.copy()
         env["PYTHONUTF8"] = "1"
         env["PYTHONIOENCODING"] = "utf-8"
-        for k in [k for k in env if k.startswith("_PYI_") or k == "_MEIPASS2"]:
-            del env[k]                                    # PyInstaller 로 묶은 앱이 물려주는 값이 변환기(역시 묶음)를 헷갈리게 하지 않도록
-        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
-        fd, logp = tempfile.mkstemp(prefix="hwpx2ndhmd-", suffix=".log")
+        env["NDHMD_TOOL_LOG"] = ""                        # 아래에서 로그 파일 경로로 채운다
+        again = frozen_app() and cmd[0] == sys.executable and len(cmd) > 1 and cmd[1] == "--run-tool"
+        if not again:                                     # Writer 자신을 다시 부르는 것이 아닐 때만 지운다(자신이면 풀어 둔 폴더를 다시 쓴다)
+            for k in [k for k in env if k.startswith("_PYI_") or k == "_MEIPASS2"]:
+                del env[k]                                # PyInstaller 로 묶은 앱이 물려주는 값이 변환기(역시 묶음)를 헷갈리게 하지 않도록
+            env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+        fd, logp = tempfile.mkstemp(prefix=info["tool"] + "-", suffix=".log")
+        env["NDHMD_TOOL_LOG"] = logp
         kw = dict(cwd=str(md.parent), stdin=subprocess.DEVNULL, stdout=fd, stderr=subprocess.STDOUT, env=env)
         if os.name == "nt":
             kw["creationflags"] = 0x08000000              # CREATE_NO_WINDOW
@@ -25224,7 +25919,7 @@ class MainWindow(QMainWindow):
                 os.unlink(logp)
             except OSError:
                 pass
-            QMessageBox.warning(self, "실행 실패", _T("hwpx2ndhmd 를 실행하지 못했습니다.") + f"\n{e}")
+            QMessageBox.warning(self, "실행 실패", _T(f"{info['tool']} 를 실행하지 못했습니다.") + f"\n{e}")
             return
         os.close(fd)
         self._hwpx_proc = proc
@@ -25242,8 +25937,10 @@ class MainWindow(QMainWindow):
         self._hwpx_timer.timeout.connect(self._hwpx_tick)
         self._hwpx_timer.start()
         prog = QProgressDialog(_T(f"{hwpx.name} 변환 중…"), _T("취소"), 0, 0, self)
-        prog.setWindowTitle("hwpx 들여오기")
-        prog.setWindowModality(Qt.WindowModal)
+        prog.setWindowTitle(info["title"])
+        # WindowModal 은 macOS 에서 부모 창에 붙는 '시트'가 된다. 시트가 닫히는 중에 결과 창(exec)이 열리면
+        # 시트가 남아 창이 먹통이 되고 결과 창 뒤에 가려진다. 시트가 되지 않도록 ApplicationModal 로 한다.
+        prog.setWindowModality(Qt.ApplicationModal)
         prog.setMinimumDuration(400)
         prog.canceled.connect(self._hwpx_cancel)
         self._hwpx_prog = prog
@@ -25320,8 +26017,19 @@ class MainWindow(QMainWindow):
         prog, self._hwpx_prog = self._hwpx_prog, None
         if prog is not None:
             prog.blockSignals(True)         # close() 가 canceled 를 내보내 프로세스를 죽이지 않게
+            try:
+                prog.reset()                # 아직 안 떴으면(변환이 0.4초 안에 끝남) '늦게 띄우기' 타이머를 멈춘다 —
+                                            # 안 멈추면 결과 창이 열린 뒤 이 창이 뒤늦게 떠서, 창 모달이라 가려진 채 눌리지도 않는다
+            except Exception:
+                pass
+            prog.hide()
             prog.close()
-            prog.deleteLater()
+            prog.setParent(None)
+            try:                            # deleteLater 는 결과 창의 중첩 루프가 도는 동안 실행되지 않는다 → 바로 지운다
+                import shiboken6
+                shiboken6.delete(prog)
+            except Exception:
+                prog.deleteLater()
 
     @staticmethod
     def _hwpx_made_files(folder: Path, since: float) -> list:
@@ -25366,13 +26074,16 @@ class MainWindow(QMainWindow):
             pass
         forced = self._hwpx_forced and made_now          # 통계를 낸 뒤 매달려 있어 우리가 끝낸 경우
         if self._hwpx_cancelled and not made_now:
-            self.statusBar().showMessage("hwpx 들여오기를 취소했습니다.", 5000)
+            self.statusBar().showMessage(_T(f"{IMPORT_KINDS[self._hwpx_kind]['title']}를 취소했습니다."), 5000)
             return
         if not self._hwpx_cancelled and not forced and (rc != 0 or not md.exists()):
-            ConsoleOutputDialog(self, "hwpx 들여오기 실패", raw or "출력이 없습니다.").show()
-            self.statusBar().showMessage("hwpx 들여오기 실패", 5000)
+            title = IMPORT_KINDS[self._hwpx_kind]["title"]
+            ConsoleOutputDialog(self, _T(f"{title} 실패"), raw or "출력이 없습니다.").show()
+            self.statusBar().showMessage(_T(f"{title} 실패"), 5000)
             return
-        report = hwpx_parse_report(raw)
+        kind = self._hwpx_kind
+        report = (hwpx_parse_report(raw) if kind == "hwpx"
+                  else plain_tool_report(raw, IMPORT_KINDS[kind]["tool"]))
         n = len(report["warnings"])
         self.statusBar().showMessage(
             f"{hwpx.name} 들여오기 완료 — {md.name} (확인할 것 {n}건)" if n
@@ -25389,9 +26100,14 @@ class MainWindow(QMainWindow):
                 note = (note + "\n" if note else "") + _T("작업공간을 옮기지 않았습니다. 만든 원고는 아래 폴더에 있습니다: ") + str(md.parent)
         else:
             self.refresh_drawer()
-        dlg = HwpxResultDialog(self, md, report, self._hwpx_made_files(md.parent, t0), note, can_open)
-        if dlg.exec() == QDialog.Accepted and can_open:
-            self.open_path(md)
+        made = self._hwpx_made_files(md.parent, t0)
+        title = _T(f"{IMPORT_KINDS[kind]['title']} 결과")
+
+        def show_result():
+            dlg = ImportResultDialog(self, md, report, made, note, can_open, title)
+            if dlg.exec() == QDialog.Accepted and can_open:
+                self.open_path(md)
+        QTimer.singleShot(200, show_result)           # 진행 창이 완전히 닫힌 뒤에 결과 창을 연다
 
     # -- Typst 변환 (ndhmd2typst, 시제품) -------------------------------------------
 
@@ -30519,6 +31235,92 @@ _EN = {
     'CJK 낫표(『』 「」)': 'CJK corner brackets (『』 「」)',
     '프랑스식 기메(«» ‹›)': 'French guillemets («» ‹›)',
     '작업공간 전환': 'Switch workspace',
+    '탭 나열을 표로…': 'Tabbed text to table…',
+    '탭 나열을 표로': 'Tabbed text to table',
+    '표로 만들 줄을 찾지 못했습니다(탭으로 칸을 나눈 줄이 필요합니다).': 'No lines to turn into a table (cells must be separated by tabs).',
+    '{}행 {}열의 표를 만듭니다.': 'Make a table of {0} rows × {1} columns.',
+    '머리행 없이': 'No header row',
+    '첫 줄을 머리행으로': 'First line is the header',
+    '자동 — 빈 줄을 거의 안 쓴 문서에만 빈 줄을 넣음': 'Auto — add blank lines only to documents that rarely use them',
+    '늘 — 문단 사이에 빈 줄을 넣음': 'Always — put a blank line between paragraphs',
+    '그대로 — 빈 줄을 넣지 않음': 'As is — add no blank lines',
+    '문단 구분': 'Paragraph breaks',
+    '주석 처리/풀기(&/)': 'Toggle Comment(&/)',
+    '주석 처리/풀기': 'Toggle Comment',
+    '주석 처리했습니다.': 'Commented out.',
+    '주석을 풀었습니다.': 'Uncommented.',
+    '안에 이미 주석이 있어 묶지 않았습니다(HTML 주석은 겹칠 수 없습니다).': 'Not wrapped: there is already a comment inside (HTML comments cannot nest).',
+    'front matter 안에서는 HTML 주석을 쓸 수 없습니다(YAML 은 # 을 씁니다).': 'HTML comments cannot be used in front matter (YAML uses #).',
+    '원고·그림·부속 파일이 작업공간 맨 위에 생깁니다.': 'The manuscript, pictures and side files go in the top folder of the workspace.',
+    '작업공간 안의 폴더여야 합니다. 목록·검색 등 일부 기능은 불편할 수 있습니다.': 'Must be inside the workspace. Some features (lists, search) may be awkward.',
+    '변환 뒤 이 폴더를 새 작업공간으로 엽니다(작업공간 밖도 됩니다).': 'After converting, this folder opens as the new workspace (it may be outside the current one).',
+    '원고와 그림 폴더(…_media)가 작업공간 맨 위에 생깁니다.': 'The manuscript and picture folder (…_media) go in the top folder of the workspace.',
+    '테두리·바탕색·병합이 중요하면 ‘모두 tabularray’를 고르세요.': 'If borders, shading or merged cells matter, choose ‘All tabularray’.',
+    'Scrivener 3 의 MultiMarkdown 원고용. RTF 서식(글꼴·색)은 읽지 않습니다.': 'For MultiMarkdown drafts in Scrivener 3. RTF formatting (fonts, colors) is not read.',
+    'WMF·EMF 그림 변환에 씁니다. 비워 두면 자동으로 찾습니다.': 'Used to convert WMF/EMF pictures. Leave empty to find automatically.',
+    'Scrivener 프로젝트 고르기': 'Choose Scrivener project',
+    '프로젝트 경로(.scriv 폴더, 또는 그 안의 .scrivx 파일)를 적거나 붙여 넣거나, Finder·탐색기에서 이 창으로 끌어다 놓으세요.': 'Type or paste the project path (the .scriv folder, or the .scrivx file inside it), or drag it from Finder/Explorer onto this window.',
+    '폴더 찾기…': 'Browse folder…',
+    '.scrivx 파일 찾기…': 'Browse .scrivx file…',
+    'Scrivener 프로젝트 폴더': 'Scrivener project folder',
+    '.scrivx 파일 찾기': 'Find .scrivx file',
+    'Scrivener 프로젝트가 아닙니다 — .scrivx 가 든 .scriv 폴더여야 합니다.': 'This is not a Scrivener project — it must be a .scriv folder containing a .scrivx file.',
+    'Word 문서(.docx)…': 'Word document (.docx)…',
+    'Scrivener 프로젝트(.scriv)…': 'Scrivener project (.scriv)…',
+    'docx 들여오기': 'Import docx',
+    'Scrivener 들여오기': 'Import Scrivener project',
+    'docx 들여오기 결과': 'docx import result',
+    'Scrivener 들여오기 결과': 'Scrivener import result',
+    'docx 들여오기 실패': 'docx import failed',
+    'Scrivener 들여오기 실패': 'Scrivener import failed',
+    'docx 들여오기를 취소했습니다.': 'docx import cancelled.',
+    'Scrivener 들여오기를 취소했습니다.': 'Scrivener import cancelled.',
+    'pandoc 이 필요합니다': 'pandoc is required',
+    "docx 를 읽으려면 pandoc 이 필요한데 찾지 못했습니다. https://pandoc.org 에서 설치한 뒤 다시 시도하세요.\n\n설치했는데도 이 안내가 나오면 환경설정의 'ndhmd PATH' 에 pandoc 이 있는 폴더를 적어 주세요.": "Reading docx needs pandoc, which was not found. Install it from https://pandoc.org and try again.\n\nIf this message still appears after installing, add the folder that contains pandoc to 'ndhmd PATH' in Preferences.",
+    'Scrivener 프로젝트가 아닙니다(.scrivx 가 없습니다): {}\n.scriv 로 끝나는 프로젝트 폴더를 골라 주세요.': 'This is not a Scrivener project (no .scrivx found): {0}\nChoose a project folder that ends with .scriv.',
+    'Scrivener 프로젝트(.scriv) 폴더': 'Scrivener project (.scriv) folder',
+    'Word 문서 (*.docx);;모든 파일 (*)': 'Word documents (*.docx);;All files (*)',
+    '내장 ({})': 'Built in ({0})',
+    '문서 클래스': 'Document class',
+    '긴 표로 볼 행 수': 'Rows that make a long table',
+    '저자·날짜로 볼 스타일': 'Styles to treat as author/date',
+    '예: 필자, 발표자  (쉼표로 구분)': 'e.g. Writer, Presenter  (comma-separated)',
+    '예: --headings style': 'e.g. --headings style',
+    '예: --no-titles': 'e.g. --no-titles',
+    '문서 제목': 'Document title',
+    '스타일': 'Style',
+    '자동 — 제목 스타일, 없으면 굵은 번호 문단으로 추정': 'Automatic — heading styles; if none, guess from bold numbered paragraphs',
+    '제목 스타일만': 'Heading styles only',
+    '자동 — 보통 표는 마크다운 표, 복잡한 표만 tabularray': 'Automatic — plain tables as Markdown, only complex tables as tabularray',
+    '모두 마크다운 표': 'All as Markdown tables',
+    '모두 tabularray — 테두리·바탕색·병합·열 너비를 살림': 'All as tabularray — keeps borders, shading, merged cells and column widths',
+    '한글에서 내보낸 보고서의 표처럼 테두리·바탕색·병합이 중요한 표는 ‘모두 tabularray’를 고르세요. 마크다운 표는 서식을 담지 못합니다.': 'For tables where borders, shading and merged cells matter (such as tables in reports exported from Hangul), choose “All as tabularray”. Markdown tables cannot hold such formatting.',
+    '본문의 그리스 문자를 수식으로 바꾸지 않고 그대로 둠': 'Keep Greek letters in the text as they are (do not convert them to math)',
+    '바인더의 문서 제목을 깊이에 맞는 # 제목으로 넣기': 'Insert the binder document titles as # headings of matching depth',
+    '지움 — 스타일 표식을 없앰 (타이핑한 글자 그대로)': 'Remove — drop style markers (keep the typed text as is)',
+    '옮김 — 제목·인용·가운데·굵게·기울임 등을 ndhmd 로': 'Translate — convert headings, quotes, centering, bold, italic and so on to ndhmd',
+    '남김 — 스타일 표식을 HTML 주석으로 남김': 'Keep — leave style markers as HTML comments',
+    '컴파일에서 뺀 문서도 넣기': 'Include documents excluded from compile',
+    'MultiMarkdown 으로 쓴 원고를 위한 변환입니다. RTF 서식(글꼴·색 등)은 읽지 않고 타이핑한 글자를 그대로 꺼냅니다. Scrivener 3 형식만 읽습니다.': 'This conversion is for manuscripts written in MultiMarkdown. RTF formatting (fonts, colors and so on) is not read; the typed text is taken as is. Only the Scrivener 3 format is read.',
+    '찾지 못했습니다 (LaTeXiT 수식을 되살리려면 poppler 가 필요합니다)': 'Not found (poppler is needed to restore LaTeXiT equations)',
+    '작업공간의 맨 위 폴더에 원고를 만듭니다. 그림 폴더(…_media)도 그 자리에 생깁니다.': 'The manuscript is created in the top folder of the workspace. The picture folder (…_media) also appears there.',
+    '작업공간 안의 폴더여야 합니다. 그림 폴더(…_media)도 이 폴더에 생깁니다. 작업공간은 바뀌지 않지만, 하위 폴더의 원고는 작업공간의 일부 기능(목록·검색 등)에서 불편할 수 있습니다.': 'It must be a folder inside the workspace. The picture folder (…_media) is created there too. The workspace does not change, but a manuscript in a subfolder can be awkward with some workspace features (lists, search and so on).',
+    'LaTeXiT 수식 {}개를 LaTeX 으로 되살렸습니다.': 'Restored {0} LaTeXiT equations as LaTeX.',
+    '그림 {}개를 {} 에 꺼냈습니다.': 'Extracted {0} pictures to {1}.',
+    'docx2ndhmd 를 찾지 못했습니다': 'docx2ndhmd was not found',
+    'docx2ndhmd 를 찾지 못했습니다.': 'docx2ndhmd was not found.',
+    'PATH 와 ndhmd4tex 가 있는 폴더에 docx2ndhmd 가 없습니다. 위치를 지정해 주세요.': 'docx2ndhmd is not on PATH or in the folder that contains ndhmd4tex. Please point to its location.',
+    'docx2ndhmd 위치': 'docx2ndhmd location',
+    'docx2ndhmd (docx2ndhmd docx2ndhmd.py docx2ndhmd.exe);;모든 파일 (*)': 'docx2ndhmd (docx2ndhmd docx2ndhmd.py docx2ndhmd.exe);;All files (*)',
+    'docx2ndhmd 옵션 도움말': 'docx2ndhmd option help',
+    'docx2ndhmd 를 실행하지 못했습니다.': 'Could not run docx2ndhmd.',
+    'scriv2ndhmd 를 찾지 못했습니다': 'scriv2ndhmd was not found',
+    'scriv2ndhmd 를 찾지 못했습니다.': 'scriv2ndhmd was not found.',
+    'PATH 와 ndhmd4tex 가 있는 폴더에 scriv2ndhmd 가 없습니다. 위치를 지정해 주세요.': 'scriv2ndhmd is not on PATH or in the folder that contains ndhmd4tex. Please point to its location.',
+    'scriv2ndhmd 위치': 'scriv2ndhmd location',
+    'scriv2ndhmd (scriv2ndhmd scriv2ndhmd.py scriv2ndhmd.exe);;모든 파일 (*)': 'scriv2ndhmd (scriv2ndhmd scriv2ndhmd.py scriv2ndhmd.exe);;All files (*)',
+    'scriv2ndhmd 옵션 도움말': 'scriv2ndhmd option help',
+    'scriv2ndhmd 를 실행하지 못했습니다.': 'Could not run scriv2ndhmd.',
     '변환이 끝나기 전에 중단했습니다. 원고는 만들어져 있지만 일부 내용이 빠졌을 수 있습니다.': 'Stopped before the conversion finished. The manuscript exists, but some content may be missing.',
     '변환기가 결과를 낸 뒤에도 끝나지 않아 마무리했습니다(하위 프로그램이 매달린 것으로 보입니다).': 'The converter did not exit after reporting its result, so the import was wrapped up (a helper program seems to be stuck).',
     '저장 위치': 'Save location',
