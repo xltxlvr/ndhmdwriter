@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.21.7"
+__version__ = "0.21.10"
 
 from contextlib import contextmanager
 
@@ -21810,7 +21810,7 @@ class MainWindow(QMainWindow):
         act(other_menu, "한글 문서(.hwpx)…", None, self.import_hwpx)
         act(other_menu, "Word 문서(.docx)…", None, self.import_docx)
         act(other_menu, "Scrivener 프로젝트(.scriv)…", None, self.import_scriv)
-        act(m, "저장(&S)", QKeySequence.Save, self.save_file)
+        act(m, "저장(&S)", QKeySequence.Save, self.save_by_user)
         act(m, "다른 이름으로 저장(&A)…", "Ctrl+Shift+S", self.save_file_as)
         m.addSeparator()
         act(m, "이 파일 다시 읽기(&R)", "F5", self.reload_current_file)
@@ -22025,10 +22025,10 @@ class MainWindow(QMainWindow):
         act(m, "책 컴파일(&B)", "Ctrl+Shift+B", lambda: self.run_compile("book"))
         act(m, "이 파일만 컴파일(&F)", "Ctrl+Alt+B", lambda: self.run_compile("file"))
         m.addSeparator()
-        act(m, "본문만 tex 변환(&D)", None, self.convert_body_tex)
         act(m, "변환후 tex 열기(&V)", "Ctrl+Alt+T", self.convert_and_open_tex)
         self._act_open_tex = act(m, "결과 tex 열기(&X)", "Ctrl+Shift+T",
                                  self.open_result_tex)
+        act(m, "본문만 tex 변환(&D)", None, self.convert_body_tex)
         m.addSeparator()
         act(m, "책을 HTML로 변환(&H)", None, lambda: self.run_html("book"))
         act(m, "이 파일만 HTML로 변환", None, lambda: self.run_html("file"))
@@ -22048,6 +22048,19 @@ class MainWindow(QMainWindow):
         act(m, "환경설정(&P)…", "Ctrl+,", self.open_preferences)
         act(m, "쪽 설정(&G)…", None, self.open_page_setup)
         act(m, "문서 글꼴(&F)…", None, self.open_font_setup)
+        m.addSeparator()
+        self._act_autosave = QAction("컴파일 시 자동 저장(&A)", self, checkable=True)
+        self._act_autosave.setChecked(self._settings.value("compile/autosave", False, type=bool))
+        self._act_autosave.setToolTip("켜면 tex 컴파일·변환 때 저장하지 않은 원고를 묻지 않고 저장합니다.")
+        self._act_autosave.toggled.connect(
+            lambda on: self._settings.setValue("compile/autosave", bool(on)))
+        m.addAction(self._act_autosave)
+        self._act_compile_on_save = QAction("저장하면 컴파일(&B)", self, checkable=True)
+        self._act_compile_on_save.setChecked(self._settings.value("compile/on_save", False, type=bool))
+        self._act_compile_on_save.setToolTip("켜면 원고를 저장(Ctrl+S)할 때마다 책을 컴파일합니다. 이때는 정방향 검색을 하지 않습니다.")
+        self._act_compile_on_save.toggled.connect(
+            lambda on: self._settings.setValue("compile/on_save", bool(on)))
+        m.addAction(self._act_compile_on_save)
         m.addSeparator()
         act(m, "테마 전환(&T)", "Ctrl+Shift+D", self.toggle_theme)
         act(m, "글자 크게", QKeySequence.ZoomIn, lambda: self._zoom(0.5))
@@ -22796,7 +22809,11 @@ class MainWindow(QMainWindow):
         return [p for p, d in self._dirty_docs.items()
                if bool(d.toPlainText().strip())]
 
-    def confirm_discard_all(self, what: str) -> bool:
+    def confirm_before_tex(self, what: str) -> bool:
+        """tex 컴파일·변환 앞의 확인. [설정] ▸ 컴파일 시 자동 저장이 켜져 있으면 묻지 않고 저장한다."""
+        return self.confirm_discard_all(what, autosave=self._settings.value("compile/autosave", False, type=bool))
+
+    def confirm_discard_all(self, what: str, autosave: bool = False) -> bool:
         """여러 파일에 걸친 미저장 편집을 한 번에 확인한다.
 
         개별 파일마다 따로 물으면 번거롭다 — 목록을 보여주고 한 번에
@@ -22819,7 +22836,7 @@ class MainWindow(QMainWindow):
         if not pending:
             return True
         names = "\n".join(f"  · {self.workspace.relative(p)}" for p in pending[:10])
-        r = QMessageBox.question(
+        r = QMessageBox.Save if autosave else QMessageBox.question(
             self, "저장하지 않은 원고",
             f"{what} 전에 다음 원고를 저장할까요?\n\n{names}\n\n"
             + (f"저장하지 않고 종료하면 그 편집은 사라집니다."
@@ -26350,7 +26367,7 @@ class MainWindow(QMainWindow):
             if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(result))):
                 QMessageBox.warning(self, "Typst 변환", f"{result.name} 을(를) 열지 못했습니다.")
 
-    def run_compile(self, scope: str = "book"):
+    def run_compile(self, scope: str = "book", from_save: bool = False):
         """scope: 'book' — 책 최상위(포함을 다 펼친 전체),
                   'file' — 지금 연 파일만 낱장으로(자신의 front matter,
                   setup: 상속은 그대로 적용된다). 부모가 없는 파일이면
@@ -26361,13 +26378,16 @@ class MainWindow(QMainWindow):
             return
         if self._compile_proc is not None:
             return                       # 이미 진행 중
-        if not self.confirm_discard_all("컴파일"):
+        if not self.confirm_before_tex("컴파일"):
             return
         if not self._ensure_tool():
             return
+        for d in self.findChildren(ConsoleOutputDialog):
+            d.close()                       # 지난번 실패 창이 쌓이지 않게
         target = (self._path if scope == "file"
                  else LabelIndex.book_files(self.index, self._path)[0])
         self._compile_target = target
+        self._save_build = from_save          # 저장 때문에 도는 컴파일은 PDF 뷰어를 앞으로 끌어오지 않는다
         self._start_convert(target)
 
     def _start_convert(self, target: Path, external: bool = False):
@@ -26554,7 +26574,7 @@ class MainWindow(QMainWindow):
                 note += f"   ·   하위 파일 낡은 산출물 {cleaned}개 정리"
             self.statusBar().showMessage(f"컴파일 성공 — {pdf.name}{note}", 6000)
             if pdf.exists():
-                self._open_compiled_pdf(pdf)
+                self._show_built_pdf(pdf)
             return
 
         if backend == "latexmk":
@@ -26611,6 +26631,16 @@ class MainWindow(QMainWindow):
                 except OSError:
                     pass
         return n
+
+    def _show_built_pdf(self, pdf: Path):
+        """저장해서 돈 컴파일은 정방향 검색을 하지 않는다. 그 PDF 를 이번 실행에서 처음 만든 때만
+        위치 없이 한 번 열고, 그 뒤에는 뷰어가 스스로 다시 읽게 둔다. 직접 시킨 컴파일은 환경설정대로."""
+        opened = self.__dict__.setdefault("_opened_pdfs", set())
+        if not getattr(self, "_save_build", False):
+            self._open_compiled_pdf(pdf)
+        elif pdf not in opened and self.prefs.after_compile() != "none":
+            self._open_pdf_plain(pdf)
+        opened.add(pdf)
 
     def _open_compiled_pdf(self, pdf: Path):
         """컴파일이 성공한 뒤 PDF 를 연다. 기본은 정방향 검색이다.
@@ -26795,7 +26825,7 @@ class MainWindow(QMainWindow):
             return
         if self._compile_proc is not None:
             return                       # 이미 다른 컴파일/변환이 진행 중
-        if not self.confirm_discard_all("변환후 tex 열기"):
+        if not self.confirm_before_tex("변환후 tex 열기"):
             return
         if not self._ensure_tool():
             return
@@ -26812,7 +26842,7 @@ class MainWindow(QMainWindow):
             return
         if self._compile_proc is not None:
             return
-        if not self.confirm_discard_all("본문만 tex 변환"):
+        if not self.confirm_before_tex("본문만 tex 변환"):
             return
         if not self._ensure_tool():
             return
@@ -27185,6 +27215,38 @@ class MainWindow(QMainWindow):
         if self._path is None:
             return self.save_file_as()
         return self._write(self._path)
+
+    def save_by_user(self) -> bool:
+        """[파일 ▶ 저장] — 사용자가 직접 저장한 때만 '저장하면 컴파일'이 따라간다.
+        (컴파일·구조 바꾸기 등이 안에서 부르는 save_file 은 컴파일을 부르지 않는다.)"""
+        if not self.save_file():
+            return False
+        if (self._settings.value("compile/on_save", False, type=bool)
+                and self._path is not None and self._path.suffix.lower() in (".md", ".markdown")):
+            self._compile_on_save()
+        return True
+
+    def _compile_on_save(self):
+        """컴파일 중에 또 저장하면, 끝난 뒤 한 번만 더 컴파일한다."""
+        if self._compile_proc is None:
+            self.run_compile("book", from_save=True)
+            return
+        if getattr(self, "_recompile_timer", None) is not None:
+            return                                  # 이미 예약됨
+        timer = self._recompile_timer = QTimer(self)
+        timer.setInterval(200)
+
+        def check():
+            if self._compile_proc is not None:
+                return
+            timer.stop()
+            timer.deleteLater()
+            self._recompile_timer = None
+            if self._path is not None and self._path.suffix.lower() in (".md", ".markdown"):
+                self.run_compile("book", from_save=True)
+
+        timer.timeout.connect(check)
+        timer.start()
 
     def save_file_as(self) -> bool:
         if not self._require_workspace():
@@ -31235,6 +31297,10 @@ _EN = {
     'CJK 낫표(『』 「」)': 'CJK corner brackets (『』 「」)',
     '프랑스식 기메(«» ‹›)': 'French guillemets («» ‹›)',
     '작업공간 전환': 'Switch workspace',
+    '저장하면 컴파일(&B)': 'Compile on Save(&B)',
+    '켜면 원고를 저장(Ctrl+S)할 때마다 책을 컴파일합니다. 이때는 정방향 검색을 하지 않습니다.': 'When on, the book is compiled every time you save (Ctrl+S), without a forward search.',
+    '컴파일 시 자동 저장(&A)': 'Save Automatically on Compile(&A)',
+    '켜면 tex 컴파일·변환 때 저장하지 않은 원고를 묻지 않고 저장합니다.': 'When on, unsaved manuscripts are saved without asking before TeX compile/conversion.',
     '탭 나열을 표로…': 'Tabbed text to table…',
     '탭 나열을 표로': 'Tabbed text to table',
     '표로 만들 줄을 찾지 못했습니다(탭으로 칸을 나눈 줄이 필요합니다).': 'No lines to turn into a table (cells must be separated by tabs).',
