@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.21.10"
+__version__ = "0.21.11"
 
 from contextlib import contextmanager
 
@@ -25520,7 +25520,9 @@ class MainWindow(QMainWindow):
             # 파일을 줄 때는 -n(새 인스턴스) --args 로 실행 인자로 넘긴다. 이미 떠 있는 앱에
             # `open -a 앱 파일` 하면 "파일 열기 이벤트"로 가는데 tblrDoumi 는 인자만 처리한다.
             args = ["-n", "-a", "tblrDoumi", "--args", file] if file else ["-a", "tblrDoumi"]
-            if QProcess.startDetached("open", args):
+            # startDetached 는 open 이 시작됐는지만 알려 준다. 앱이 없는지는
+            # open 의 종료 코드로만 알 수 있어 끝까지 기다린다(곧바로 끝난다).
+            if QProcess.execute("open", args) == 0:
                 self.statusBar().showMessage("tblrDoumi 실행 중…", 3000)
                 return
         elif sys.platform == "win32":
@@ -25529,12 +25531,7 @@ class MainWindow(QMainWindow):
                 self.prefs.write(tblrdoumi_path=found)
                 return
 
-        r = QMessageBox.question(
-            self, "tblrDoumi",
-            "tblrDoumi를 정해진 자리에서 찾지 못했습니다. "
-            "실행 파일을 직접 지정할까요?",
-            QMessageBox.Yes | QMessageBox.No)
-        if r != QMessageBox.Yes:
+        if not self._ask_tblrdoumi_missing():
             return
         name_filter = ("tblrDoumi (tblrDoumi.app)" if sys.platform == "darwin"
                        else "tblrDoumi (tblrDoumi.exe)")
@@ -25546,6 +25543,27 @@ class MainWindow(QMainWindow):
             self.prefs.write(tblrdoumi_path=name)
         else:
             QMessageBox.warning(self, "tblrDoumi", "실행하지 못했습니다.")
+
+    def _ask_tblrdoumi_missing(self) -> bool:
+        """tblrDoumi 를 못 찾았다고 알리고 받을 곳을 가르쳐 준다.
+        실행 파일을 직접 지정하겠다고 하면 True."""
+        box = QMessageBox(self)
+        box.setIcon(QMessageBox.Information)
+        box.setWindowTitle("tblrDoumi")
+        box.setText("tblrDoumi를 찾지 못했습니다.")
+        box.setTextFormat(Qt.PlainText)
+        info = _T("설치되어 있지 않다면 아래 주소에서 받을 수 있습니다.")
+        box.setInformativeText(f"{info}\n\n{TBLRDOUMI_URL}")
+        box.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        web = box.addButton("웹 페이지 열기", QMessageBox.AcceptRole)
+        pick = box.addButton("실행 파일 지정…", QMessageBox.ActionRole)
+        close = box.addButton("닫기", QMessageBox.RejectRole)
+        box.setDefaultButton(web)
+        box.setEscapeButton(close)
+        box.exec()
+        if box.clickedButton() is web:
+            QDesktopServices.openUrl(QUrl(TBLRDOUMI_URL))
+        return box.clickedButton() is pick
 
     @staticmethod
     def _start_tblrdoumi_at(path: str, file: str = "") -> bool:
@@ -29843,6 +29861,9 @@ def locate_pdf_viewer():
     return None, None
 
 
+TBLRDOUMI_URL = "https://github.com/xltxlvr/tblrdoumi"
+
+
 def locate_tblrdoumi() -> str | None:
     """Windows 에서 tblrDoumi.exe 가 흔히 설치되는 두 자리를 본다 —
     사용자가 직접 지목한 곳이다. macOS 는 여기서 경로를 찾지 않는다 —
@@ -31018,7 +31039,6 @@ _EN = {
     'ndhmd4tex 를 실행하지 못했습니다.\n컴파일 ▸ 마크업 점검를 다시 눌러 위치를 지정할 수 있습니다.': 'Could not run ndhmd4tex.\nChoose Compile ▸ Markup check again to specify its location.',
     '마크업 점검 — {}   오류 {} · 경고 {}   (누르면 그 줄로 갑니다)': 'Markup check — {0}   Errors {1} · Warnings {2}   (click to jump to that line)',
     'tblrDoumi 로 보냈습니다 — 거기서 LaTeX 를 복사해 이 창에 붙여넣으세요. ({})': 'Sent to tblrDoumi — copy the LaTeX there and paste it into this window. ({0})',
-    'tblrDoumi를 정해진 자리에서 찾지 못했습니다. 실행 파일을 직접 지정할까요?': 'tblrDoumi was not found at its standard locations. Specify the executable manually?',
     'tblrDoumi 실행 파일 선택': 'Select the tblrDoumi executable',
     '{} 메타데이터 덤프 중…': 'Dumping metadata of {0}…',
     '프론트매터 덤프 완료': 'Front matter dump finished',
@@ -31297,6 +31317,10 @@ _EN = {
     'CJK 낫표(『』 「」)': 'CJK corner brackets (『』 「」)',
     '프랑스식 기메(«» ‹›)': 'French guillemets («» ‹›)',
     '작업공간 전환': 'Switch workspace',
+    'tblrDoumi를 찾지 못했습니다.': 'tblrDoumi was not found.',
+    '설치되어 있지 않다면 아래 주소에서 받을 수 있습니다.': 'If it is not installed, you can get it from the address below.',
+    '웹 페이지 열기': 'Open web page',
+    '실행 파일 지정…': 'Choose executable…',
     '저장하면 컴파일(&B)': 'Compile on Save(&B)',
     '켜면 원고를 저장(Ctrl+S)할 때마다 책을 컴파일합니다. 이때는 정방향 검색을 하지 않습니다.': 'When on, the book is compiled every time you save (Ctrl+S), without a forward search.',
     '컴파일 시 자동 저장(&A)': 'Save Automatically on Compile(&A)',

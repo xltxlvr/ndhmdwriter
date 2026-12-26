@@ -1,6 +1,6 @@
 ---
 title: ndhmdWriter 사용자 설명서 (참조편) — 초고
-author: ndhmdWriter 0.21.10 기준
+author: ndhmdWriter 0.21.11 기준
 toplevel: chapter
 setup: [articlelike.nmd,defaultnoto.nmd]
 classoption+: chapter
@@ -1424,7 +1424,7 @@ ndhmd4tex 0.22부터 원고에 ` ```external tool=도구이름, caption=…, lab
 
 ### tblrDoumi 실행 {#sec:tblrdoumi}
 
-**[도구 ▶ tblrDoumi 실행]**. 사용자가 따로 만든 표 편집 앱을 띄운다. 연동은 **클립보드뿐**이다: 거기서 만든 표를 복사해 편집창에 `Ctrl+V` 한다. 찾는 순서: 저장된 경로 → (macOS) `open -a tblrDoumi` / (Windows) `C:\Program Files\tblrDoumi\tblrDoumi.exe` → `%LOCALAPPDATA%\Programs\tblrDoumi\tblrDoumi.exe`. 못 찾으면 직접 지정할지 묻고, 실행되면 그 경로를 저장한다. 리눅스는 자동 탐색이 없다.
+**[도구 ▶ tblrDoumi 실행]**. 사용자가 따로 만든 표 편집 앱을 띄운다. 연동은 **클립보드뿐**이다: 거기서 만든 표를 복사해 편집창에 `Ctrl+V` 한다. 찾는 순서: 저장된 경로 → (macOS) `open -a tblrDoumi` / (Windows) `C:\Program Files\tblrDoumi\tblrDoumi.exe` → `%LOCALAPPDATA%\Programs\tblrDoumi\tblrDoumi.exe`. 못 찾으면 그 사실과 받을 곳(<https://github.com/xltxlvr/tblrdoumi>)을 알려 준다. 그 창에서 `웹 페이지 열기`로 바로 가거나, 다른 자리에 설치했다면 `실행 파일 지정…`으로 직접 고를 수 있고, 실행되면 그 경로를 저장한다. 리눅스는 자동 탐색이 없다.
 
 **표 → tblrDoumi로 보내기**(0.5beta31). 커서를 **파이프 표 또는 grid 표** 안에 두고 우클릭 `tblrDoumi로 보내기 (병합·정렬 유지)`를 고르면, 표가 tblrDoumi의 파일 형식 `.tblr`(JSON)로 만들어져 tblrDoumi에서 열린다. 병합 셀(행·열 병합)과 열 정렬(`l`/`c`/`r`)이 유지되고, 셀 안의 마크다운은 ndhmd4tex로 LaTeX가 되어 들어간다(`**굵게**` → `\textbf{…}`, `&` → `\&`). 가로선은 전부 그은 `hlines`로 시작하므로 tblrDoumi에서 고치면 된다. 파일은 임시 폴더 `ndhmd_tblr`에 `table-시각.tblr`로 만들어지며, 연 뒤 상태표시줄에 경로가 나온다. 다 만든 뒤에는 tblrDoumi에서 LaTeX를 복사해 이 창에 붙여넣는다 — 본문의 `\begin{tblr}…\end{tblr}`는 ndhmd4tex가 그대로 통과시킨다.
 
@@ -1432,7 +1432,7 @@ ndhmd4tex 0.22부터 원고에 ` ```external tool=도구이름, caption=…, lab
 - macOS에서는 이미 떠 있는 앱이 파일 열기 이벤트를 처리하지 않으므로 `open -n --args 파일`로 **새 인스턴스를 띄워** 파일을 넘긴다. Windows는 `tblrDoumi.exe 파일`.
 - tblrDoumi를 못 열면 상태표시줄에 나온 경로를 tblrDoumi의 `열기`에서 직접 고르면 된다.
 
-**grid 표 → tblrDoumi**(0.5beta29). 병합 셀이 있어 간단 표 편집기로 못 보내는 grid 표는, 커서를 표 안에 두고 우클릭 `grid 표를 TSV로 복사하고 tblrDoumi 열기`를 고른다. 표 전체가 **TSV(탭으로 나뉜 글)로 클립보드에** 들어가고 tblrDoumi가 실행되므로, 거기서 붙여넣으면 된다. TSV에는 병합을 담을 수 없어 **병합 셀은 풀리고 왼쪽 위 칸에만 글이 들어간다**(가려진 칸은 빈 칸) — 병합은 tblrDoumi에서 다시 한다. 한 셀의 여러 줄은 공백으로 이어지고, 머리글 구분 `=`·정렬 표시는 담기지 않는다. 해석할 수 없는 grid 표 위에서는 이 메뉴가 나오지 않는다. tblrDoumi를 못 찾으면 직접 지정할지 묻지만, TSV는 이미 클립보드에 있다.
+**grid 표 → tblrDoumi**(0.5beta29). 병합 셀이 있어 간단 표 편집기로 못 보내는 grid 표는, 커서를 표 안에 두고 우클릭 `grid 표를 TSV로 복사하고 tblrDoumi 열기`를 고른다. 표 전체가 **TSV(탭으로 나뉜 글)로 클립보드에** 들어가고 tblrDoumi가 실행되므로, 거기서 붙여넣으면 된다. TSV에는 병합을 담을 수 없어 **병합 셀은 풀리고 왼쪽 위 칸에만 글이 들어간다**(가려진 칸은 빈 칸) — 병합은 tblrDoumi에서 다시 한다. 한 셀의 여러 줄은 공백으로 이어지고, 머리글 구분 `=`·정렬 표시는 담기지 않는다. 해석할 수 없는 grid 표 위에서는 이 메뉴가 나오지 않는다. tblrDoumi를 못 찾으면 위의 안내 창이 뜨지만, TSV는 이미 클립보드에 있다.
 
 # 점검과 컴파일 {#ch:compile}
 
@@ -1523,10 +1523,11 @@ ndhmd4tex 0.22부터 원고에 ` ```external tool=도구이름, caption=…, lab
 - 성공: 상태표시줄 `컴파일 성공 — 이름.pdf`(6초). 이어서 환경설정의 "컴파일 뒤" 동작이 실행된다([#sec:after-compile]절).
 - 실패(latexmk): 점검 패널 `컴파일 실패 — 이름   오류 N개   (누르면 그 줄로 갑니다)`. 로그에서 오류를 못 찾았거나 ksruncltex이면 콘솔 창 `컴파일 실패 (백엔드)`에 출력 원문 전체를 보인다.
 
-  **`오류 위치로`**(0.4.113). 콘솔 창 `컴파일 실패 (백엔드)` 아래에 이 버튼이 생긴다. 출력에서 tex 오류의 행을 찾아(`./note1.tex:23: Undefined control sequence.` 꼴, 또는 `! 메시지` 뒤의 `l.23 …` 꼴) `.nmdsync`로 **원고의 해당 줄**을 찾아 그리로 커서를 옮기고, 상태표시줄에 `tex 23행 → note1.md:4  메시지`를 8초 보인다. `ndhmdsync --line 23 note1.tex`를 따로 돌리지 않아도 같은 자리가 나온다(같은 규칙으로 읽는다). 오류가 여럿이면 버튼 글자에 `(1/3)`처럼 순서가 붙고, 누를 때마다 다음 오류로 가며 끝에서는 처음으로 돌아온다.
+- **`오류 위치로`**(0.4.113). 콘솔 창 `컴파일 실패 (백엔드)` 아래에 이 버튼이 생긴다. 출력에서 tex 오류의 행을 찾아(`./note1.tex:23: Undefined control sequence.` 꼴, 또는 `! 메시지` 뒤의 `l.23 …` 꼴) `.nmdsync`로 **원고의 해당 줄**을 찾아 그리로 커서를 옮기고, 상태표시줄에 `tex 23행 → note1.md:4  메시지`를 8초 보인다. `ndhmdsync --line 23 note1.tex`를 따로 돌리지 않아도 같은 자리가 나온다(같은 규칙으로 읽는다). 오류가 여럿이면 버튼 글자에 `(1/3)`처럼 순서가 붙고, 누를 때마다 다음 오류로 가며 끝에서는 처음으로 돌아온다.
   - 변환한 그 `.tex`의 행만 되짚는다. `.sty` 따위 다른 파일의 오류와 `==> Fatal error occurred` 줄은 뺀다. 같은 tex 행은 한 번만 센다. 대응할 오류가 없으면 버튼은 나오지 않는다.
   - 위치는 근사이다. 문단 안의 줄은 비례로 보간한 줄이고, 원고 줄이 정확히 같다는 보장은 없다.
   - 오류가 `{{}}`로 포함된 파일의 줄이면 그 파일이 열린다. 이동은 위치 되짚기 이력에 쌓인다([#sec:history]절).
+
 - 산출물은 대상 원고와 **같은 폴더**에 `이름.tex` `.pdf` `.log` `.nmdsync`(+ synctex, aux 등)로 생긴다. 책 컴파일이면 책 루트 이름으로, 이 파일만 컴파일이면 그 파일 이름으로 만들어진다.
 - **본문만 tex 변환**(0.13.1, `컴파일 ▶ 본문만 tex 변환`)은 지금 연 파일을 `ndhmd4tex --default NONE`으로 변환해 `이름-body.tex`로 남긴다. front matter와 프리앰블 없이 pandoc이 만든 본문 LaTeX 조각 그대로이며, 컴파일은 하지 않는다. 컴파일용 `이름.tex`를 덮어쓰지 않고, `작업공간 청소`로도 지워지지 않는다. 문서 구조(class·preamble·title 등)는 쓰지 않지만 `mapping:`·`mappingrule:`·`toplevel:` 같은 마크업 번역 규칙은 `--default NONE`에서도 적용된다. 그래서 `환경설정 ▶ 이 파일만 ▶ 최상위 헤더 가져오기`가 켜져 있으면 최상위 원고의 규칙을 가져와 변환한다.
 - **저장하면 컴파일**(`설정 ▶ 저장하면 컴파일`, 기본 꺼짐). 켜면 `.md` 원고를 직접 저장(`Ctrl+S`, `파일 ▶ 저장`)할 때마다 **책 컴파일**을 한다(낱장 원고면 그 파일). 컴파일 중에 다시 저장하면 끝난 뒤 한 번만 더 컴파일한다. `.bib` 같은 보조 파일 저장이나 앱이 안에서 하는 저장에는 따라가지 않는다. 이렇게 도는 컴파일은 **정방향 검색을 하지 않는다**. PDF는 이번 실행에서 처음 만든 때만 한 번 열고(환경설정이 '열지 않음'이면 열지 않는다), 그 뒤에는 뷰어가 바뀐 파일을 다시 읽게 둔다. 커서 위치로 가려면 `Ctrl+Alt+F`를 쓴다. 직접 시킨 컴파일은 환경설정대로 연다. 다른 원고에 저장하지 않은 편집이 있으면 평소처럼 묻는다(`컴파일 시 자동 저장`을 켜면 묻지 않는다).
