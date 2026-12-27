@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.21.12"
+__version__ = "0.21.14"
 
 from contextlib import contextmanager
 
@@ -7793,7 +7793,7 @@ class PreferencesDialog(QDialog):
         self.external_always = QCheckBox("```external 블록의 외부 도구 실행을 묻지 않고 항상 허용 (--external)")
         self.external_always.setChecked(self.prefs.external_always())
         self.external_always.setToolTip(
-            "원고에 ```external 블록이 있고 결과가 _external/ 에 아직 없으면 ndhmd4tex·ndhmd2html 이 mapping 에\n"
+            "원고에 ```external 블록이 있고 결과가 _external/ 에 아직 없으면 ndhmd4tex·ndhmd2html·ndhmd2typst 가 mapping 에\n"
             "등록된 외부 도구를 실행해야 합니다. 기본은 실행 전에 한 번 묻습니다(결과가 이미 있으면 묻지 않습니다).\n"
             "남의 원고를 열 때도 명령이 돌 수 있으므로, 내 원고만 다룰 때에만 켜세요.")
         form.addRow("외부 도구 블록", self.external_always)
@@ -22055,6 +22055,7 @@ class MainWindow(QMainWindow):
         m.addSeparator()
         act(m, "책을 Typst 파일로 변환", None, lambda: self.run_typst(False))
         act(m, "책을 Typst 거쳐 PDF로 변환", None, lambda: self.run_typst(True))
+        act(m, "Typst PDF 열기", None, self.open_typst_pdf)
         act(m, "Typst 산출물 지우기…", None, self.clean_typst)
         m.addSeparator()
         act(m, "PDF에서 이 위치 보기(&V)", "Ctrl+Alt+F", self.forward_search)
@@ -26184,9 +26185,11 @@ class MainWindow(QMainWindow):
             if not name:
                 return
             self.typst_tool.set_path(Path(name))
-        target = LabelIndex.book_files(self.index, self._path)[0]
+        self._start_typst(LabelIndex.book_files(self.index, self._path)[0], as_pdf)
+
+    def _start_typst(self, target: Path, as_pdf: bool, external: bool = False):
         out = target.with_name(target.stem + "-typst.typ")
-        args = ["-o", str(out)] + (["--pdf"] if as_pdf else [])
+        args = ["-o", str(out)] + (["--pdf"] if as_pdf else []) + self.external_args(external)
         cmd = self.typst_tool.command([*args, str(target)])
         if cmd is None:
             return
@@ -26195,7 +26198,8 @@ class MainWindow(QMainWindow):
         proc = QProcess(self)
         proc.setWorkingDirectory(str(target.parent))
         proc.setProcessChannelMode(QProcess.MergedChannels)
-        proc.finished.connect(lambda code, stt, p=proc, r=result: self._typst_finished(p, r))
+        proc.finished.connect(
+            lambda code, stt, p=proc, r=result, t=target, a=as_pdf: self._typst_finished(p, r, t, a))
         proc.errorOccurred.connect(lambda e, p=proc: self._typst_failed(p))
         self._typst_proc = proc
         proc.start(cmd[0], cmd[1:])
@@ -26325,6 +26329,23 @@ class MainWindow(QMainWindow):
                      f"{out.name} — 책 폴더에 저장했습니다(HTML 변환이 쓰는 파일과 같습니다)."
                      + (f"\n{raw.splitlines()[-1]}" if raw else "")).show()
 
+    def open_typst_pdf(self):
+        """이미 만든 <원고>-typst.pdf 를 그대로 연다(다시 변환하지 않는다). 없으면 변환하고,
+        성공하면 _typst_finished 가 연다."""
+        if self._path is None:
+            QMessageBox.information(self, "Typst PDF 열기", "먼저 원고를 열어 주세요.")
+            return
+        if self._typst_proc is not None:
+            self.statusBar().showMessage("Typst 변환 중입니다. 끝난 뒤 다시 열어 주세요.", 5000)
+            return
+        target = LabelIndex.book_files(self.index, self._path)[0]
+        pdf = target.with_name(target.stem + "-typst.pdf")
+        if not pdf.is_file():
+            self.run_typst(True)
+            return
+        if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(pdf))):
+            QMessageBox.warning(self, "Typst PDF 열기", f"{pdf.name} 을(를) 열지 못했습니다.")
+
     def typst_products(self, target: Path):
         """(자동 생성물 목록, 꾸밈 파일 또는 None) — 지금 있는 것만. 꾸밈 파일 `-typst_style.typ` 은 처음
         한 번만 만들고 사람이 고치므로 따로 다룬다."""
@@ -26385,12 +26406,17 @@ class MainWindow(QMainWindow):
         self._typst_proc = None
         QMessageBox.warning(self, "실행 실패", "ndhmd2typst 를 실행하지 못했습니다.")
 
-    def _typst_finished(self, proc, result: Path):
+    def _typst_finished(self, proc, result: Path, target: Path = None, as_pdf: bool = False):
         if proc is not self._typst_proc:
             return
         self._typst_proc = None
         raw = decode_subprocess_output(bytes(proc.readAllStandardOutput())).strip()
         self.refresh_drawer()            # ndhmd.typ·꾸밈 파일이 새로 생겼을 수 있다(실패해도)
+        if proc.exitCode() != 0 and target is not None and self.offer_external(
+                raw, lambda ext, t=target, a=as_pdf: self._start_typst(t, a, ext)):
+            if self._typst_proc is None:         # 실행하지 않겠다고 했다
+                self.statusBar().showMessage("Typst 변환 실패", 5000)
+            return
         if proc.exitCode() != 0 or not result.exists():
             ConsoleOutputDialog(self, "Typst 변환 실패", raw or "출력이 없습니다.").show()
             self.statusBar().showMessage("Typst 변환 실패", 5000)
@@ -30062,7 +30088,7 @@ _EN = {
     '커서 자리의 앞뒤 몇 블록을 TeX 로 약식 조판해 오른쪽에 보여 줍니다(ndhmd4tex --preview-at).': 'Quickly typesets a few blocks around the cursor with TeX and shows them on the right (ndhmd4tex --preview-at).',
     '외부 도구 블록': 'External tool blocks',
     '```external 블록의 외부 도구 실행을 묻지 않고 항상 허용 (--external)': 'Always run external tools of ```external blocks without asking (--external)',
-    '원고에 ```external 블록이 있고 결과가 _external/ 에 아직 없으면 ndhmd4tex·ndhmd2html 이 mapping 에\n등록된 외부 도구를 실행해야 합니다. 기본은 실행 전에 한 번 묻습니다(결과가 이미 있으면 묻지 않습니다).\n남의 원고를 열 때도 명령이 돌 수 있으므로, 내 원고만 다룰 때에만 켜세요.': "If the manuscript has an ```external block and its result is not yet in _external/, ndhmd4tex / ndhmd2html must run the\nexternal tool registered in the mapping. By default Writer asks once before running (not when the result already exists).\nCommands may also run when you open someone else's manuscript, so turn this on only for your own manuscripts.",
+    '원고에 ```external 블록이 있고 결과가 _external/ 에 아직 없으면 ndhmd4tex·ndhmd2html·ndhmd2typst 가 mapping 에\n등록된 외부 도구를 실행해야 합니다. 기본은 실행 전에 한 번 묻습니다(결과가 이미 있으면 묻지 않습니다).\n남의 원고를 열 때도 명령이 돌 수 있으므로, 내 원고만 다룰 때에만 켜세요.': "If the manuscript has an ```external block and its result is not yet in _external/, ndhmd4tex / ndhmd2html / ndhmd2typst must run the\nexternal tool registered in the mapping. By default Writer asks once before running (not when the result already exists).\nCommands may also run when you open someone else's manuscript, so turn this on only for your own manuscripts.",
     '문헌 목록(HTML)': 'Bibliography (HTML)',
     'HTML 변환 때마다 biber 문헌 목록을 새로 준비 (--bibharvest)': 'Rebuild the biber bibliography on every HTML conversion (--bibharvest)',
     'front matter 에 bibliography: 가 있고 .bbl 이 biber 형식이면 ndhmd2html 은 bbl2bibitem.lua(texlua)로\n<이름>-thebib.tex 를 만들어야 목록을 씁니다. 기본은 그 목록이 없거나 낡았을 때 변환 뒤에 한 번 묻습니다.\n켜면 변환할 때마다 다시 만들므로 느릴 수 있습니다(이전 컴파일이 만든 .tex 와 texlua 가 필요).': 'If the front matter has bibliography: and the .bbl is in biber format, ndhmd2html must build\n<name>-thebib.tex with bbl2bibitem.lua (texlua) before it can use the list. By default Writer asks once after a conversion when that file is missing or stale.\nTurning this on rebuilds it on every conversion, which can be slow (needs the .tex from a previous compile, and texlua).',
@@ -31335,6 +31361,8 @@ _EN = {
     'CJK 낫표(『』 「」)': 'CJK corner brackets (『』 「」)',
     '프랑스식 기메(«» ‹›)': 'French guillemets («» ‹›)',
     '작업공간 전환': 'Switch workspace',
+    'Typst PDF 열기': 'Open Typst PDF',
+    'Typst 변환 중입니다. 끝난 뒤 다시 열어 주세요.': 'Typst conversion is running. Open it again when it has finished.',
     'tblrDoumi를 찾지 못했습니다.': 'tblrDoumi was not found.',
     '설치되어 있지 않다면 아래 주소에서 받을 수 있습니다.': 'If it is not installed, you can get it from the address below.',
     '웹 페이지 열기': 'Open web page',
