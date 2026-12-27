@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.21.11"
+__version__ = "0.21.12"
 
 from contextlib import contextmanager
 
@@ -7854,7 +7854,7 @@ class PreferencesDialog(QDialog):
             '  "steps": [["asy", "-f", "pdf", "-noV", "{src}"]],\n'
             '  "outputs": ["{stem}.pdf"], "crop": "none"}]')
         self.jig_kinds.setToolTip(
-            "조각 그림 도구의 종류를 더하거나 바꾼다(JSON 목록). 같은 id(plain, asy, lilypond, musixtex,\n"
+            "조각 그림 도구의 종류를 더하거나 바꾼다(JSON 목록). 같은 id(plain, asy, gnuplot, lilypond, musixtex,\n"
             "pmx, mtx, mpost)는 적은 키만 덮어쓴다. 키: label, ext, comment, engines, steps(명령 목록),\n"
             "outputs, crop(ink|none), template, timeout. 명령에는 {src} {stem} {engine}\n"
             "{inc:-I}(검색 폴더마다 -I 폴더) {glob:패턴} 을 쓸 수 있다. 저장하면 새로 여는 조각 그림 창부터 적용된다.")
@@ -11176,6 +11176,15 @@ JIGSAW_KINDS_BUILTIN = {
                   ["mptopdf", "{glob:{stem}.[0-9]*}"]],
         "outputs": ["{stem}-*.pdf"], "crop": "none", "timeout": 60,
         "template": "prologues:=3;\nbeginfig(1);\n  draw fullcircle scaled 2cm withpen pencircle scaled 2;\nendfig;\nend\n"},
+    # gnuplot 은 출력 파일을 명령행으로 받지 않으므로 터미널과 출력을 -e 로 먼저 정해 준다.
+    # 소스에서 `set terminal pdfcairo size …` 를 다시 쓰면 그쪽이 이긴다.
+    "gnuplot": {
+        "label": "gnuplot", "ext": ".gp", "comment": "#",
+        "engines": [],
+        "steps": [["gnuplot", "-e", "set terminal pdfcairo enhanced; set output '{stem}.pdf'", "{src}"]],
+        "outputs": ["{stem}.pdf"], "crop": "ink", "timeout": 60,
+        "template": "# 크기를 바꾸려면: set terminal pdfcairo size 12cm,8cm\n"
+                    "set grid\nset samples 500\nplot [-10:10] sin(x)/x title \"sin(x)/x\"\n"},
 }
 
 
@@ -11286,8 +11295,9 @@ class JigsawFigure:
     #: 현재 쓰는 종류 표(내장 + 사용자 JSON). 앱이 환경설정을 읽을 때 use_kinds 로 갱신한다.
     KINDS = dict(JIGSAW_KINDS_BUILTIN)
     MARK_SLASH = "// ndhmdWriter jigsaw"
-    KIND_LINE_RE = re.compile(r"^(?:%|//) kind: ([\w-]+)\s*$", re.M)
-    ENGINE_LINE_RE = re.compile(r"^(?:%|//) engine: (\S+)\s*$", re.M)
+    MARK_HASH = "# ndhmdWriter jigsaw"
+    KIND_LINE_RE = re.compile(r"^(?:%|//|#) kind: ([\w-]+)\s*$", re.M)
+    ENGINE_LINE_RE = re.compile(r"^(?:%|//|#) engine: (\S+)\s*$", re.M)
 
     @classmethod
     def use_kinds(cls, kinds: dict):
@@ -11304,7 +11314,7 @@ class JigsawFigure:
 
     @classmethod
     def is_mark(cls, head: str) -> bool:
-        return head.startswith(cls.MARK) or head.startswith(cls.MARK_SLASH)
+        return head.startswith((cls.MARK, cls.MARK_SLASH, cls.MARK_HASH))
 
     @classmethod
     def kind_of(cls, text: str) -> str:
@@ -11358,7 +11368,7 @@ class JigsawFigure:
         if kind is None or kid == "latex":
             return None
         i, engine, crop = 1, "", None
-        hdr = re.compile(r"^(?:%|//) (kind|engine|crop): (\S+)\s*$")
+        hdr = re.compile(r"^(?:%|//|#) (kind|engine|crop): (\S+)\s*$")
         while i < len(lines) and (m := hdr.match(lines[i])):
             if m.group(1) == "engine":
                 engine = m.group(2)
@@ -11498,6 +11508,9 @@ class JigsawFigure:
         env = dict(os.environ)
         env["TEXINPUTS"] = os.pathsep.join(
             [*(str(d) for d in search_dirs), env.get("TEXINPUTS", "")])
+        # gnuplot 이 데이터 파일(plot "data.txt")과 load 를 찾을 폴더.
+        env["GNUPLOT_LIB"] = os.pathsep.join(
+            d for d in [*(str(d) for d in search_dirs), env.get("GNUPLOT_LIB", "")] if d)
         timeout = float(kind.get("timeout", cls.TIMEOUT))
         text = ""
         for step in kind["steps"]:
@@ -11512,6 +11525,11 @@ class JigsawFigure:
                 return False, f"{args[0]} 을(를) 실행하지 못했습니다: {e}", text
             text += run.stdout.decode("utf-8", "replace")
             if run.returncode != 0:
+                if src.suffix == ".gp":
+                    # 오류의 줄 번호를 표지 줄을 뺀, 편집창의 번호로 바꾼다.
+                    head = len(cls.compose_native(kid, kind, "@", engine, crop).split("@")[0].splitlines())
+                    text = re.sub(r'("jigsaw\.gp",? line )(\d+)',
+                                  lambda m: m[1] + str(max(1, int(m[2]) - head)), text)
                 ex = cls._tool_excerpt(text)
                 first = next((ln for ln in ex.splitlines() if ln.strip()), "")
                 return False, f"{args[0]} 이(가) 오류로 끝났습니다. {first}".strip(), ex
@@ -30060,7 +30078,7 @@ _EN = {
     "'이 파일만' 변환·컴파일 때 책 최상위 원고의 헤더를 가져와 쓴다 (--inherit-meta)": 'When converting/compiling "this file only", use the book\'s top-level header (--inherit-meta)',
     '책 안의 한 파일만 컴파일(또는 HTML 변환)할 때, 최상위 원고의 front matter(class·classoption·preamble·\nsetup 등 — 쪽 설정·문서 글꼴 블록 포함)를 그대로 씁니다. 그 파일 자신의 front matter 는 무시하고,\ntitle·author·date·maketitle·tocloft 는 가져오지 않아 표지·목차는 생기지 않습니다.\n본문과 줄 번호는 그 파일 그대로여서 앞뒤 검색(.nmdsync)은 어긋나지 않습니다.\n끄면 지금까지처럼 그 파일을 단독으로 처리합니다. 책 전체 변환·컴파일, 책이 아닌 단독 원고에는 영향이 없습니다.': "When compiling (or converting to HTML) a single file of a book, use the top-level manuscript's front matter\n(class, classoption, preamble, setup, ... including the page-setup and document-font blocks) as is. The file's own front matter is ignored,\nand title, author, date, maketitle and tocloft are not taken, so no cover page or table of contents appears.\nThe body and line numbers stay the file's own, so forward/backward search (.nmdsync) is not thrown off.\nWhen off, the file is processed on its own as before. Whole-book conversion/compiling and standalone manuscripts are unaffected.",
     '조각 그림 종류': 'Fragment figure kinds',
-    '조각 그림 도구의 종류를 더하거나 바꾼다(JSON 목록). 같은 id(plain, asy, lilypond, musixtex,\npmx, mtx, mpost)는 적은 키만 덮어쓴다. 키: label, ext, comment, engines, steps(명령 목록),\noutputs, crop(ink|none), template, timeout. 명령에는 {src} {stem} {engine}\n{inc:-I}(검색 폴더마다 -I 폴더) {glob:패턴} 을 쓸 수 있다. 저장하면 새로 여는 조각 그림 창부터 적용된다.': 'Add or change the kinds of fragment-figure tools (JSON list). An entry with an existing id (plain, asy, lilypond, musixtex,\npmx, mtx, mpost) overrides only the keys you give. Keys: label, ext, comment, engines, steps (command list),\noutputs, crop (ink|none), template, timeout. Commands may use {src} {stem} {engine}\n{inc:-I} (-I folder for each search folder) and {glob:pattern}. Applies from the next fragment-figure window you open.',
+    '조각 그림 도구의 종류를 더하거나 바꾼다(JSON 목록). 같은 id(plain, asy, gnuplot, lilypond, musixtex,\npmx, mtx, mpost)는 적은 키만 덮어쓴다. 키: label, ext, comment, engines, steps(명령 목록),\noutputs, crop(ink|none), template, timeout. 명령에는 {src} {stem} {engine}\n{inc:-I}(검색 폴더마다 -I 폴더) {glob:패턴} 을 쓸 수 있다. 저장하면 새로 여는 조각 그림 창부터 적용된다.': 'Add or change the kinds of fragment-figure tools (JSON list). An entry with an existing id (plain, asy, lilypond, musixtex,\npmx, mtx, mpost) overrides only the keys you give. Keys: label, ext, comment, engines, steps (command list),\noutputs, crop (ink|none), template, timeout. Commands may use {src} {stem} {engine}\n{inc:-I} (-I folder for each search folder) and {glob:pattern}. Applies from the next fragment-figure window you open.',
     '조판 미리보기': 'Typeset preview',
     '지금 갱신 (Shift+F6)': 'Refresh now (Shift+F6)',
     '닫기 (F6)': 'Close (F6)',
