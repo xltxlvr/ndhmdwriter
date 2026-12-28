@@ -1,6 +1,6 @@
 ---
 title: ndhmdWriter 사용자 설명서 (참조편) — 초고
-author: ndhmdWriter 0.21.14 기준
+author: ndhmdWriter 0.21.15 기준
 toplevel: chapter
 setup: [articlelike.nmd,defaultnoto.nmd]
 classoption+: chapter
@@ -66,7 +66,7 @@ compileoption: --lualatex --missingchar
 
 {작업공간} ::  원고를 모아 두는 폴더 하나. 앱은 한 번에 작업공간 하나만 연다.
 {원고} ::  작업공간 최상위에 있는 `.txt` `.md` `.nmd` `.mmd` 파일.
-{부속 파일} ::  `.yaml` `.yml` `.bib` 파일. 원고는 아니지만 서랍에 나타나고 열어서 고칠 수 있다.
+{부속 파일} ::  `.yaml` `.yml` `.bib` 파일과, mapping의 `external:`에 적힌 도우미 파일(`.py` 등). 원고는 아니지만 서랍에 나타나고 열어서 고칠 수 있다.
 {책, 장, 하위} ::  `{{파일이름}}` 줄로 맺어진 포함 관계. 아무에게도 포함되지 않은 원고가 **책**(최상위), 책이 포함한 것이 **장**, 장이 포함한 것이 **하위**이다.
 {서랍} ::  작업공간의 파일 목록을 보여 주는 왼쪽 패널.
 {날개} ::  화면 오른쪽의 **라벨 날개**와 **TOC** 두 패널의 통칭.
@@ -340,7 +340,7 @@ compileoption: --lualatex --missingchar
   구역 & 내용 & 기본 & 클릭 \\
 \midrule
   \texttt{컴파일 참고 (N)} & 최상위의 컴파일 참고 파일(\texttt{ksruncltex\_\allowbreak{}missingchar.\allowbreak{}txt}), 모든 \texttt{.sty}·\texttt{.cls}, 컴파일되지 않은 \texttt{.tex}, Typst 꾸밈·스타일 \texttt{.typ}(\ref{sec:compile-notes}절). 컴파일 참고 파일이 있으면 머리글에 \texttt{⚠}·경고색 & 펼침 & \textbf{내용을 훑어본다}(별도 창) \\
-  \texttt{부속 파일 (N)} & 최상위의 \texttt{.\allowbreak{}yaml} \texttt{.\allowbreak{}yml} \texttt{.\allowbreak{}bib} (거르기가 적용됨) & 펼침 & 편집창에서 연다 \\
+  \texttt{부속 파일 (N)} & 최상위의 \texttt{.\allowbreak{}yaml} \texttt{.\allowbreak{}yml} \texttt{.\allowbreak{}bib}, external 도구의 도우미 파일(\ref{sec:external}절). 거르기가 적용됨 & 펼침 & 편집창에서 연다 \\
   \texttt{자료 창고 (N)} & \texttt{\_assets/\allowbreak{}} 안의 모든 파일(재귀) & 펼침 & 아무 일 없음 — 우클릭으로만 \\
   \texttt{폴더이름/\allowbreak{} (N)} & 하위 폴더 하나당 한 구역(재귀, 확장자 불문) & 접힘 & 아무 일 없음 — 우클릭으로만 \\
 \bottomrule
@@ -1243,6 +1243,16 @@ ndhmd4tex 0.22부터 원고에 ` ```external tool=도구이름, caption=…, lab
 - 환경설정 `컴파일·도구` 탭의 `외부 도구 블록 … 항상 허용` 체크를 켜면 처음부터 늘 `--external`을 준다(기본 꺼짐). 남의 원고를 열어도 그 원고의 mapping에 적힌 명령이 돌 수 있으므로 내 원고만 다룰 때 권한다.
 - 서랍은 `_external/`을 보여 주지 않는다(`_images/`와 같다). 결과 그림은 [도구 ▶ 그림 들여오기]의 `다운로드 및 생성 그림도 보기`로 본다.
 - 편집창의 ` ```external ` 블록은 아직 미리보기가 없다(코드 블록처럼 보인다).
+
+**도우미 파일**(0.21.15). mapping의 `external:`에 적힌 파일은 서랍의 `부속 파일` 구역에 나타나고, 클릭하면 편집창에서 열린다. 난수 seed를 바꾸는 따위의 일을 여기서 한다.
+
+- **보이는 것**: `prelude:`·`deps:`에 적은 파일과, `run:`·`web:` 명령에 직접 적은 스크립트. 확장자는 가리지 않으며 하위 폴더에 있어도 경로가 적혀 있으면 보인다. 도구 팁에 그 파일을 쓰는 원고가 나온다.
+- **안 보이는 것**: 설정에 적지 않은 파일. 다른 코드가 `import` 하는 파일이라도 `deps:`에 적어야 보인다. 적지 않으면 그 파일을 고쳐도 블록이 다시 돌지 않는다. 이진 파일, 2MB를 넘는 파일, 작업공간 밖의 파일도 뺀다.
+- **설정을 읽는 곳**: 최상위 원고의 front matter `mapping:`·`mappingrule:`·`setup:`, 본문의 `<!--ndhmd mappingrule-->` 구간, 환경설정 ndhmd4tex 옵션의 `--config`. 목록은 저장된 파일을 기준으로 한다.
+
+- **편집**: 원고용 입력 편의(둥근 따옴표, 문장부호 바꾸기, 목록 잇기)를 끄고 친 글자를 그대로 넣는다. Enter는 들여쓰기를 유지하고(`:`나 여는 괄호 뒤에서는 한 단 더), Tab은 빈칸을 넣는다. `.py .r .sh .rb .jl .pl .gp .toml`은 `#` 주석을 칠하고 `Ctrl+/`로 주석을 붙이거나 뗀다. 라벨 날개·TOC·미리보기는 비운다.
+- **컴파일**: 도우미 파일을 연 채 컴파일·HTML·Typst 변환을 하면 그 파일을 쓰는 원고가 대상이다. 여러 원고가 쓰면 직전에 보던 원고를 고른다. `저장하면 컴파일`도 같다.
+- 작업공간 찾기/바꾸기는 도우미 파일을 훑지 않는다. 이름을 바꾸면 설정에 적은 이름은 손으로 고쳐야 한다.
 
 ## 그림 들여오기 {#sec:image-import}
 
@@ -2216,4 +2226,3 @@ Qt의 `\w`, `\d`, `\s`, `\b`, `[[:alpha:]]`는 기본으로 **ASCII만** 뜻한�
 - 파이썬 `re` — <https://docs.python.org/ko/3/library/re.html>
 
 이 부록의 시험 결과는 Qt 6(PySide6)에서 확인한 것이며, 쓰는 Qt·PCRE2 판에 따라 드문 문법(`\N{U+…}` 등)은 다를 수 있다.
-

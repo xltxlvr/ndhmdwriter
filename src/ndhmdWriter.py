@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.21.14"
+__version__ = "0.21.15"
 
 from contextlib import contextmanager
 
@@ -1102,7 +1102,7 @@ class NdhmdHighlighter(QSyntaxHighlighter):
         self._build_formats()
 
     def set_kind(self, kind: str, rehighlight: bool = False):
-        kind = kind if kind in ("yaml", "bib") else "md"
+        kind = kind if kind in ("yaml", "bib", "code", "plain") else "md"
         if kind != self._kind:
             self._kind = kind
             if rehighlight:
@@ -1111,13 +1111,19 @@ class NdhmdHighlighter(QSyntaxHighlighter):
     @staticmethod
     def kind_for_path(path) -> str:
         suffix = Path(path).suffix.lower() if path else ""
-        return {".yaml": "yaml", ".yml": "yaml", ".bib": "bib"}.get(suffix, "md")
+        if not suffix or suffix in Workspace.SUFFIXES:
+            return "md"
+        if suffix in Workspace.HASH_COMMENT_SUFFIXES:
+            return "code"
+        return {".yaml": "yaml", ".yml": "yaml", ".bib": "bib"}.get(suffix, "plain")
 
     def _highlight_aux(self, text: str):
         """yaml: `#` 주석만 칠한다(줄머리이거나 앞이 공백인 `#` 부터 줄 끝까지;
         따옴표 안의 `#` 는 제외). bib: `@종류{citekey,` 의 종류는 표지색, citekey 는 굵게."""
         self.setCurrentBlockState(0)
-        if self._kind == "yaml":
+        if self._kind == "plain":
+            return
+        if self._kind in ("yaml", "code"):
             quote = ""
             for i, ch in enumerate(text):
                 if quote:
@@ -2320,6 +2326,38 @@ class Editor(QPlainTextEdit):
 
     # -- 주석 처리 ↔ 풀기 (Ctrl+/) ----------------------------------------------
 
+    def _toggle_hash_comment(self) -> str:
+        """코드 파일: 커서 줄(선택한 줄들)의 `#` 주석을 붙이거나 뗀다."""
+        if self.highlighter._kind == "plain":
+            return "plain"
+        doc, cur = self.document(), self.textCursor()
+        first = doc.findBlock(cur.selectionStart())
+        last = doc.findBlock(cur.selectionEnd())
+        if last.blockNumber() > first.blockNumber() and cur.selectionEnd() == last.position():
+            last = last.previous()
+        blocks = [doc.findBlockByNumber(n)
+                  for n in range(first.blockNumber(), last.blockNumber() + 1)]
+        filled = [b for b in blocks if b.text().strip()]
+        if not filled:
+            return "none"
+        off = all(b.text().lstrip().startswith("#") for b in filled)
+        column = min(len(b.text()) - len(b.text().lstrip()) for b in filled)
+        edit = QTextCursor(doc)
+        edit.beginEditBlock()
+        for b in filled:
+            text = b.text()
+            if off:
+                at = text.index("#")
+                width = 2 if text[at + 1:at + 2] == " " else 1
+                edit.setPosition(b.position() + at)
+                edit.setPosition(b.position() + at + width, QTextCursor.KeepAnchor)
+                edit.removeSelectedText()
+            else:
+                edit.setPosition(b.position() + column)
+                edit.insertText("# ")
+        edit.endEditBlock()
+        return "off" if off else "on"
+
     def toggle_comment(self) -> str:
         """`<!-- … -->` 로 주석 처리하거나 푼다. 되돌려 주는 값: "on"·"off"·"none"(할 것 없음)·
         "nested"(안에 이미 주석이 있어 겹칠 수 없음)·"meta"(front matter 안).
@@ -2327,6 +2365,8 @@ class Editor(QPlainTextEdit):
         - 커서(선택)가 주석 안이면 그 주석을 푼다(여러 줄 주석이면 통째로).
         - 한 줄 안의 일부를 선택했으면 그 부분만 묶는다.
         - 그 밖에는 커서 줄, 또는 선택이 걸친 줄 전체를 한 주석으로 묶는다."""
+        if self.code_mode:
+            return self._toggle_hash_comment()
         doc = self.document()
         text = doc.toPlainText()
         cur = self.textCursor()
@@ -3134,9 +3174,40 @@ class Editor(QPlainTextEdit):
                 self.viewport().setCursor(Qt.IBeamCursor)
         super().mouseMoveEvent(event)
 
+    #: 원고·yaml·bib 가 아닌 파일(external 도구의 .py 등). 원고용 입력 편의를 끈다.
+    code_mode = False
+
+    def _code_key(self, event) -> None:
+        """코드 파일의 키 처리 — 들여쓰기만 돕고 글자는 친 그대로 넣는다."""
+        key, mods = event.key(), event.modifiers()
+        cursor = self.textCursor()
+        if key in (Qt.Key_Return, Qt.Key_Enter) and mods in (Qt.NoModifier, Qt.KeypadModifier):
+            before = cursor.block().text()[:cursor.positionInBlock()]
+            indent = before[:len(before) - len(before.lstrip(" \t"))]
+            if before.rstrip().endswith((":", "{", "[", "(")):
+                indent += " " * self.tab_spaces_count
+            cursor.insertText("\n" + indent)
+            self.setTextCursor(cursor)
+        elif key == Qt.Key_Tab and mods == Qt.NoModifier:
+            if cursor.hasSelection():
+                self._block_indent(1)
+            else:
+                cursor.insertText(" " * self.tab_spaces_count)
+        elif key == Qt.Key_Backtab or (key == Qt.Key_Tab and mods == Qt.ShiftModifier):
+            self._block_indent(-1)
+        elif key == Qt.Key_BracketRight and mods == Qt.ControlModifier:
+            self._block_indent(1)
+        elif key == Qt.Key_BracketLeft and mods == Qt.ControlModifier:
+            self._block_indent(-1)
+        else:
+            super().keyPressEvent(event)
+
     def keyPressEvent(self, event):
         self._tw_key = True
         QTimer.singleShot(0, self._tw_clear)
+        if self.code_mode:
+            self._code_key(event)
+            return
         if event.key() in (Qt.Key_Return, Qt.Key_Enter):
             if event.modifiers() == Qt.NoModifier:
                 if self._continue_list():
@@ -3647,6 +3718,8 @@ class Workspace:
     #: (BookIndex 는 SUFFIXES 만 훑으므로 자동으로 빠진다) — 서랍 맨 아래
     #: 접히는 별도 구역에서 평평하게 보여준다.
     AUX_SUFFIXES = (".yaml", ".yml", ".bib")
+    #: `#` 가 주석인 코드 파일. external 도구의 도우미 파일을 편집창에서 열 때 쓴다.
+    HASH_COMMENT_SUFFIXES = (".py", ".r", ".sh", ".rb", ".jl", ".pl", ".gp", ".toml")
     #: 빌드 산출물과 숨김 폴더는 목록에서 뺀다.
     SKIP_DIRS = {".git", ".svn", "__pycache__", "_build", ".ndhmd",
                  "_images",   # ndhmd4tex 이 원격 그림을 캐싱해 두는 자리
@@ -3760,6 +3833,138 @@ class Workspace:
         순서로 훑는다. 원고가 아니므로 BookIndex 는 이걸 보지 않는다
         — 서랍의 별도 구역에서만 쓰인다."""
         yield from self._files_with(self.AUX_SUFFIXES)
+
+    def external_files(self, extra_configs=()) -> dict:
+        """mapping 의 `external:` 에 적힌, 작업공간 안의 글 파일 → 그것을 쓰는 원고 목록.
+
+        `prelude:`·`deps:` 의 파일과 `run:`·`web:` 명령에 직접 적은 스크립트를 모은다. 설정은
+        ndhmd4tex 처럼 원고 front matter 의 `mapping:`·`mappingrule:`·`setup:` 과 본문의
+        `<!--ndhmd mappingrule ... -->` 구간에서 읽고, 경로는 원고 폴더(작업공간 최상위) 기준이다.
+        extra_configs 는 옵션의 --config 파일. 원고·부속 파일·스타일처럼 서랍의 다른 구역에
+        이미 있는 것, 이진 파일, 작업공간 밖의 파일은 뺀다."""
+        if not self:
+            return {}
+        sources = list(self.source_files())
+        setup_names: set = set()
+        found: dict = {}                      # 파일 → [원고...]
+        for doc in sources:
+            for tool in self._external_tools(doc, extra_configs, setup_names):
+                for target in self._external_tool_files(tool):
+                    owners = found.setdefault(target, [])
+                    if doc not in owners:
+                        owners.append(doc)
+        for target, owners in found.items():  # setup 파일·기본 헤더는 컴파일 대상이 아니다
+            found[target] = [d for d in owners
+                             if d.resolve() not in setup_names and d.name != "ndhmd-default.nmd"]
+        return dict(sorted(found.items()))
+
+    def _cached_text(self, path: Path):
+        """(front matter dict, 구간 지시의 YAML 글 목록) — 수정 시각이 같으면 다시 읽지 않는다."""
+        try:
+            stat = path.stat()
+        except OSError:
+            return {}, []
+        cache = self.__dict__.setdefault("_ext_cache", {})
+        key = (str(path), stat.st_mtime_ns, stat.st_size)
+        if key not in cache:
+            try:
+                text = read_manuscript(path)
+            except (OSError, UnicodeDecodeError):
+                text = ""
+            meta, regions = {}, []
+            try:
+                import yaml
+                if path.suffix.lower() in (".yaml", ".yml"):
+                    meta = yaml.safe_load(text)
+                else:
+                    m = FRONTMATTER_RE.match(text)
+                    meta = yaml.safe_load(m.group(1)) if m else {}
+                    if "external" in text:
+                        regions = re.findall(r"<!--ndhmd\s+mappingrule\b(.*?)-->", text, re.S)
+            except Exception:
+                meta = {}
+            cache[key] = (meta if isinstance(meta, dict) else {}, regions)
+        return cache[key]
+
+    def _external_tools(self, doc: Path, extra_configs, setup_names: set) -> list:
+        """원고 하나에서 보이는 external 도구 정의(dict) 전부. 병합하지 않고 모은다."""
+        tools: list = []
+        seen: set = set()
+
+        def as_list(v):
+            return [v] if isinstance(v, str) else v if isinstance(v, list) else []
+
+        def add(cfg):
+            if not isinstance(cfg, dict):
+                return
+            for key in ("external", "external+"):
+                table = cfg.get(key)
+                if isinstance(table, dict):
+                    tools.extend(c for c in table.values() if isinstance(c, dict))
+
+        def add_yaml(value):
+            if isinstance(value, str):
+                try:
+                    import yaml
+                    value = yaml.safe_load(value)
+                except Exception:
+                    return
+            add(value)
+
+        def visit(path: Path, depth: int):
+            meta, regions = self._cached_text(path)
+            for name in as_list(meta.get("setup")):
+                sub = self.root / str(name)
+                if not sub.suffix:
+                    sub = sub.with_suffix(".nmd")
+                if depth < 5 and sub.is_file() and sub.resolve() not in seen:
+                    seen.add(sub.resolve())
+                    setup_names.add(sub.resolve())
+                    visit(sub, depth + 1)
+            for name in [*as_list(meta.get("mapping")), *as_list(meta.get("mapping+"))]:
+                add(self._cached_text(self.root / str(name))[0])
+            for key in ("mappingrule", "mappingrule+"):
+                add_yaml(meta.get(key))
+            for region in regions:
+                add_yaml(region)
+
+        visit(doc, 0)
+        for name in extra_configs:
+            add(self._cached_text(self.root / str(name))[0])
+        return tools
+
+    def _external_tool_files(self, tool: dict):
+        """도구 정의 하나가 가리키는, 서랍에 보일 만한 파일."""
+        names = []
+        for key in ("prelude", "deps"):
+            v = tool.get(key)
+            names += [v] if isinstance(v, str) else v if isinstance(v, list) else []
+        for key in ("run", "web"):
+            cmd = str(tool.get(key) or "").replace("\\", "/")
+            try:
+                words = shlex.split(cmd)
+            except ValueError:
+                words = cmd.split()
+            names += [w for w in words
+                      if "%(" not in w and not w.startswith("-") and Path(w).suffix]
+        listed = (*self.AUX_SUFFIXES, ".sty", ".cls", ".tex", ".typ")
+        for name in names:
+            try:
+                path = (self.root / str(name)).resolve()
+                rel = path.relative_to(self.root)
+                if not path.is_file() or path.stat().st_size > 2_000_000:
+                    continue
+                top = len(rel.parts) == 1
+                if top and path.suffix.lower() in (*self.SUFFIXES, *listed):
+                    continue
+                if "_external" in rel.parts:
+                    continue
+                with open(path, "rb") as f:
+                    if b"\0" in f.read(4096):
+                        continue
+            except (OSError, ValueError):
+                continue
+            yield path
 
     def subfolder_groups(self, exclude_dirs=frozenset()):
         """작업공간의 하위 폴더들을, 각 폴더 밑의 파일들과 함께 묶어
@@ -15714,7 +15919,7 @@ class PageSetupDialog(QDialog):
         self._win = window
         self.setWindowTitle("쪽 설정")
         self.resize(560, 560)
-        self._root = LabelIndex.book_files(window.index, window._path)[0]
+        self._root = window._doc_root()
         self._meta = {}
         self._build()
         self._load()
@@ -16421,7 +16626,7 @@ class ImageCheckDialog(QDialog):
         self.win = window
         self.setWindowTitle("그림 점검")
         self.resize(600, 400)
-        self.book_dir = LabelIndex.book_files(window.index, window._path)[0].parent
+        self.book_dir = window._doc_root().parent
 
         remote, local = scan_image_sources(window)
         self.remote = remote
@@ -22362,7 +22567,7 @@ class MainWindow(QMainWindow):
             return
         if not self.confirm_discard_all("내보내기"):
             return
-        root_file = LabelIndex.book_files(self.index, self._path)[0]
+        root_file = self._doc_root()
         try:
             text = read_manuscript(root_file)
         except (OSError, UnicodeDecodeError) as e:
@@ -22699,7 +22904,9 @@ class MainWindow(QMainWindow):
         self._switching_document = True
         try:
             self.editor.setDocument(doc)
-            self.editor.highlighter.set_kind(NdhmdHighlighter.kind_for_path(path))
+            kind = NdhmdHighlighter.kind_for_path(path)
+            self.editor.highlighter.set_kind(kind)
+            self.editor.code_mode = kind in ("code", "plain")
             self.editor.highlighter.setDocument(doc)
             self.editor.clear_search_matches()
             self._clear_scope()
@@ -22735,6 +22942,8 @@ class MainWindow(QMainWindow):
         # 여기서 매번 직접 다시 계산해 바로 건다.
         self.editor._relayout_text_column()
         self._path = path
+        if path.suffix.lower() in Workspace.SUFFIXES:
+            self._last_manuscript = path
         self._dirty = dirty
         self._baseline_text = doc.toPlainText()
         self._update_title()
@@ -23064,7 +23273,9 @@ class MainWindow(QMainWindow):
                 it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
             notes_header.setExpanded(self._notes_expanded)
 
+        externals = self._external_files()
         aux_paths = [p for p in self.workspace.aux_files() if keep(p)]
+        aux_paths += [p for p in externals if p not in aux_paths and keep(p)]
         if aux_paths:
             separator = QTreeWidgetItem(tree)
             separator.setFlags(Qt.NoItemFlags)
@@ -23080,8 +23291,11 @@ class MainWindow(QMainWindow):
             font.setItalic(True)
             header.setFont(0, font)
             for p in aux_paths:
-                it = QTreeWidgetItem(header, [p.name])
+                it = QTreeWidgetItem(header, [self.workspace.relative(p).replace(os.sep, "/")])
                 it.setData(0, Qt.UserRole, str(p))
+                if p in externals:
+                    names = ", ".join(o.name for o in externals[p]) or "setup 파일"
+                    it.setToolTip(0, f"external 도구가 쓰는 파일 — {names}")
                 it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 if current and p == current:
                     tree.setCurrentItem(it)
@@ -23226,6 +23440,50 @@ class MainWindow(QMainWindow):
         elif cur is not None or tree.selectedItems():
             tree.clearSelection()
             tree.setCurrentItem(None)
+
+    # -- external 도구의 도우미 파일 -------------------------------------------------
+
+    def _external_files(self) -> dict:
+        try:
+            words = shlex.split(self.prefs.ndhmd4tex_args())
+        except ValueError:
+            words = []
+        configs = [w.split("=", 1)[1] for w in words if w.startswith("--config=")]
+        configs += [words[i + 1] for i, w in enumerate(words[:-1]) if w == "--config"]
+        return self.workspace.external_files(configs)
+
+    def _is_code(self, path: Path | None = None) -> bool:
+        """원고도 yaml·bib 도 아닌 파일인가(기본: 지금 연 파일)."""
+        path = path or self._path
+        return (path is not None
+                and NdhmdHighlighter.kind_for_path(path) in ("code", "plain"))
+
+    def _doc_root(self) -> Path:
+        """컴파일·변환·산출물의 기준이 되는 원고. 보통은 지금 연 파일의 책 최상위.
+        도우미 파일(.py 등)을 열고 있으면 그 파일을 쓰는 원고 — 직전에 보던 원고가 거기
+        들면 그것 — 를, 쓰는 원고를 모르면 직전에 보던 원고를 준다."""
+        path = self._path
+        if self._is_code(path):
+            owners = self._external_files().get(path.resolve(), [])
+            last = getattr(self, "_last_manuscript", None)
+            if last is not None and not (last.is_file() and self.workspace.contains(last)):
+                last = None
+            if last is not None:
+                last_root = LabelIndex.book_files(self.index, last)[0]
+                if not owners or last_root in [LabelIndex.book_files(self.index, o)[0] for o in owners]:
+                    return last_root
+            if owners:
+                return LabelIndex.book_files(self.index, owners[0])[0]
+            return path
+        return LabelIndex.book_files(self.index, path)[0]
+
+    def _no_doc_for_code(self, title: str) -> bool:
+        """도우미 파일인데 컴파일할 원고를 찾지 못했으면 알리고 True."""
+        if self._is_code() and self._is_code(self._doc_root()):
+            QMessageBox.information(
+                self, title, "이 파일을 쓰는 원고를 찾지 못했습니다. 원고를 열고 다시 해 주세요.")
+            return True
+        return False
 
     def open_from_drawer(self, path: Path):
         if self._path == path:
@@ -23816,6 +24074,7 @@ class MainWindow(QMainWindow):
             return
         msg = {"on": "주석 처리했습니다.", "off": "주석을 풀었습니다.",
                "nested": "안에 이미 주석이 있어 묶지 않았습니다(HTML 주석은 겹칠 수 없습니다).",
+               "plain": "이 파일 형식은 주석 처리를 지원하지 않습니다.",
                "meta": "front matter 안에서는 HTML 주석을 쓸 수 없습니다(YAML 은 # 을 씁니다)."}.get(
                    self.editor.toggle_comment())
         if msg:
@@ -23956,7 +24215,7 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _schedule_preview(self):
-        if self._act_preview.isChecked():
+        if self._act_preview.isChecked() and not self._is_code():
             self._preview_timer.start()
 
     @Slot()
@@ -23976,7 +24235,7 @@ class MainWindow(QMainWindow):
         수식·그림·표가 있으면 미리보기 패널을 스스로 연다. 없으면 —
         그 패널이 스스로 연 것이었을 때만 — 스스로 닫는다(사용자가
         Ctrl+Shift+P 로 직접 켜 둔 거라면 그대로 둔다)."""
-        if self._focus_on or not self.prefs.auto_preview():
+        if self._focus_on or not self.prefs.auto_preview() or self._is_code():
             return
         text = self.editor.toPlainText()
         pos = self.editor.textCursor().position()
@@ -24034,7 +24293,7 @@ class MainWindow(QMainWindow):
         """
         if self._path is None:
             return None
-        root = LabelIndex.book_files(self.index, self._path)[0]
+        root = self._doc_root()
         book_dir = root.parent
 
         ordered = [book_dir / gp / name
@@ -24067,7 +24326,7 @@ class MainWindow(QMainWindow):
             return f"파일을 찾지 못했습니다: {name}"
         Preamble.LAST_ERROR = ""
         gp = Preamble.graphicspath(self.index, self._path, self._live_reader)
-        root = LabelIndex.book_files(self.index, self._path)[0]
+        root = self._doc_root()
         lines = [f"파일을 찾지 못했습니다: {name}",
                 f"책 최상위로 인식한 파일: {self.workspace.relative(root)}"]
         if Preamble.LAST_ERROR:
@@ -24106,7 +24365,7 @@ class MainWindow(QMainWindow):
         """URL 그림. 캐시 조회는 네트워크가 아니니 항상 하고, 실제
         다운로드는 설정이 켜져 있거나 사용자가 버튼을 눌러야 나간다.
         """
-        book_dir = LabelIndex.book_files(self.index, self._path)[0].parent
+        book_dir = self._doc_root().parent
         hit = cached_image(url, book_dir)
         if hit is not None:
             self.preview.set_image(str(hit), f"{head}   (캐시됨 · {hit.name})")
@@ -24601,7 +24860,9 @@ class MainWindow(QMainWindow):
             self.float_drawer()
 
     def refresh_toc(self):
-        if self._act_toc.isChecked():
+        if self._is_code():                 # `# 주석`을 제목으로 읽지 않는다
+            self.toc.tree.clear()
+        elif self._act_toc.isChecked():
             self.toc.refresh()
 
     def refresh_labels(self):
@@ -24609,6 +24870,8 @@ class MainWindow(QMainWindow):
             return
         tree = self.wing.tree
         tree.clear()
+        if self._is_code():
+            return
         needle = self.wing.needle()
 
         if self.wing.is_book():
@@ -24681,7 +24944,7 @@ class MainWindow(QMainWindow):
         """이동에 쓸 책 전체의 (path, 줄 목록). 편집 중인 파일은 편집창에서 읽는다.
         .bib 처럼 책 밖의 파일에 있을 때는 마지막으로 있던 책을 기준으로 삼는다."""
         if self._path is not None and self._path in self.index.by_path:
-            self._nav_root = LabelIndex.book_files(self.index, self._path)[0]
+            self._nav_root = self._doc_root()
         root = getattr(self, "_nav_root", None)
         if self._path in self.index.by_path or root not in self.index.by_path:
             files = LabelIndex.book_files(self.index, self._path) if self._path else []
@@ -24884,7 +25147,7 @@ class MainWindow(QMainWindow):
     def rename_item(self, path: Path):
         """부속 파일(.yaml/.bib 등)은 BookIndex 에 없어(node 가 None)
         {{}} 를 고칠 부모도 없다 — 그냥 파일 이름만 바꾼다."""
-        is_aux = path.suffix.lower() in Workspace.AUX_SUFFIXES
+        is_aux = path.suffix.lower() in Workspace.AUX_SUFFIXES or self._is_code(path)
         node = self.index.by_path.get(path)
         if (node is None and not is_aux) or not path.exists():
             self.refresh_drawer()
@@ -24895,7 +25158,8 @@ class MainWindow(QMainWindow):
         new_name = new_name.strip()
         if not ok or not new_name or new_name == old_name:
             return
-        valid_suffixes = Workspace.AUX_SUFFIXES if is_aux else Workspace.SUFFIXES
+        valid_suffixes = ((path.suffix,) if self._is_code(path)
+                          else Workspace.AUX_SUFFIXES if is_aux else Workspace.SUFFIXES)
         if not new_name.lower().endswith(tuple(s.lower() for s in valid_suffixes)):
             new_name += path.suffix
         new_path = path.parent / new_name
@@ -24961,7 +25225,7 @@ class MainWindow(QMainWindow):
     def duplicate_item(self, path: Path):
         """부속 파일은 node 가 없다 — 자식·부모 관련 처리를 전부 건너뛰고
         그냥 복제만 한다."""
-        is_aux = path.suffix.lower() in Workspace.AUX_SUFFIXES
+        is_aux = path.suffix.lower() in Workspace.AUX_SUFFIXES or self._is_code(path)
         node = self.index.by_path.get(path)
         if (node is None and not is_aux) or not path.exists():
             self.refresh_drawer()
@@ -25009,7 +25273,7 @@ class MainWindow(QMainWindow):
 
     def delete_item(self, path: Path):
         """부속 파일은 node 가 없다 — {{}} 뗄 부모도 없이 그냥 지운다."""
-        is_aux = path.suffix.lower() in Workspace.AUX_SUFFIXES
+        is_aux = path.suffix.lower() in Workspace.AUX_SUFFIXES or self._is_code(path)
         node = self.index.by_path.get(path)
         if (node is None and not is_aux) or not path.exists():
             self.refresh_drawer()
@@ -25362,7 +25626,7 @@ class MainWindow(QMainWindow):
         if not self._ensure_tool():
             return
 
-        target = LabelIndex.book_files(self.index, self._path)[0]
+        target = self._doc_root()
         cmd = self.tool_cmd(["--lint", str(target)])
         if cmd is None:
             return
@@ -25613,7 +25877,7 @@ class MainWindow(QMainWindow):
         if not self._ensure_tool():
             return
 
-        target = LabelIndex.book_files(self.index, self._path)[0]
+        target = self._doc_root()
         cmd = self.tool_cmd(["--dump-meta", "--dump-mapping", str(target)])
         if cmd is None:
             return
@@ -25763,12 +26027,16 @@ class MainWindow(QMainWindow):
             return
         if self._html_proc is not None:
             return
+        if self._no_doc_for_code("HTML 변환"):
+            return
+        if self._is_code():
+            scope = "book"
         if not self.confirm_discard_all("HTML 변환"):
             return
         if not self._ensure_html_tool():
             return
         target = (self._path if scope == "file"
-                  else LabelIndex.book_files(self.index, self._path)[0])
+                  else self._doc_root())
         st = self._settings
         options = st.value("html/options", "--toc --title-block", type=str)
         open_after = st.value("html/open", True, type=bool)
@@ -26173,6 +26441,8 @@ class MainWindow(QMainWindow):
             return
         if self._typst_proc is not None:
             return
+        if self._no_doc_for_code("Typst 변환"):
+            return
         if not self.confirm_discard_all("Typst 변환"):
             return
         if self.typst_tool.path() is None:
@@ -26185,7 +26455,7 @@ class MainWindow(QMainWindow):
             if not name:
                 return
             self.typst_tool.set_path(Path(name))
-        self._start_typst(LabelIndex.book_files(self.index, self._path)[0], as_pdf)
+        self._start_typst(self._doc_root(), as_pdf)
 
     def _start_typst(self, target: Path, as_pdf: bool, external: bool = False):
         out = target.with_name(target.stem + "-typst.typ")
@@ -26252,7 +26522,7 @@ class MainWindow(QMainWindow):
             return
         if self._thebib_proc is not None:
             return
-        root = LabelIndex.book_files(self.index, self._path)[0]
+        root = self._doc_root()
         bbl, tex = root.with_suffix(".bbl"), root.with_suffix(".tex")
         if not bbl.is_file():
             QMessageBox.information(
@@ -26338,7 +26608,7 @@ class MainWindow(QMainWindow):
         if self._typst_proc is not None:
             self.statusBar().showMessage("Typst 변환 중입니다. 끝난 뒤 다시 열어 주세요.", 5000)
             return
-        target = LabelIndex.book_files(self.index, self._path)[0]
+        target = self._doc_root()
         pdf = target.with_name(target.stem + "-typst.pdf")
         if not pdf.is_file():
             self.run_typst(True)
@@ -26362,7 +26632,7 @@ class MainWindow(QMainWindow):
             return
         if self._typst_proc is not None:
             return
-        target = LabelIndex.book_files(self.index, self._path)[0]
+        target = self._doc_root()
         auto, style = self.typst_products(target)
         if not auto and style is None:
             QMessageBox.information(self, "Typst 산출물 지우기", "지울 Typst 산출물이 없습니다.")
@@ -26440,6 +26710,10 @@ class MainWindow(QMainWindow):
             return
         if self._compile_proc is not None:
             return                       # 이미 진행 중
+        if self._no_doc_for_code("컴파일"):
+            return
+        if self._is_code():
+            scope = "book"
         if not self.confirm_before_tex("컴파일"):
             return
         if not self._ensure_tool():
@@ -26447,7 +26721,7 @@ class MainWindow(QMainWindow):
         for d in self.findChildren(ConsoleOutputDialog):
             d.close()                       # 지난번 실패 창이 쌓이지 않게
         target = (self._path if scope == "file"
-                 else LabelIndex.book_files(self.index, self._path)[0])
+                 else self._doc_root())
         self._compile_target = target
         self._save_build = from_save          # 저장 때문에 도는 컴파일은 PDF 뷰어를 앞으로 끌어오지 않는다
         self._start_convert(target)
@@ -26864,7 +27138,7 @@ class MainWindow(QMainWindow):
         """
         if self._path is None:
             return None
-        return LabelIndex.book_files(self.index, self._path)[0].with_suffix(".tex")
+        return self._doc_root().with_suffix(".tex")
 
     def result_pdf_path(self) -> Path | None:
         tex = self.result_tex_path()
@@ -27284,9 +27558,17 @@ class MainWindow(QMainWindow):
         if not self.save_file():
             return False
         if (self._settings.value("compile/on_save", False, type=bool)
-                and self._path is not None and self._path.suffix.lower() in (".md", ".markdown")):
+                and self._compiles_on_save()):
             self._compile_on_save()
         return True
+
+    def _compiles_on_save(self) -> bool:
+        """원고, 또는 원고의 external 설정에 적힌 도우미 파일이면 저장 뒤 컴파일한다."""
+        if self._path is None:
+            return False
+        if self._path.suffix.lower() in (".md", ".markdown"):
+            return True
+        return self._is_code() and bool(self._external_files().get(self._path.resolve()))
 
     def _compile_on_save(self):
         """컴파일 중에 또 저장하면, 끝난 뒤 한 번만 더 컴파일한다."""
@@ -27304,7 +27586,7 @@ class MainWindow(QMainWindow):
             timer.stop()
             timer.deleteLater()
             self._recompile_timer = None
-            if self._path is not None and self._path.suffix.lower() in (".md", ".markdown"):
+            if self._compiles_on_save():
                 self.run_compile("book", from_save=True)
 
         timer.timeout.connect(check)
@@ -28520,7 +28802,7 @@ class MainWindow(QMainWindow):
         작업공간 최상위 하나. 그림 들여오기와 같은 규칙이다."""
         if self._path is None or not self.workspace:
             return []
-        book_dir = LabelIndex.book_files(self.index, self._path)[0].parent
+        book_dir = self._doc_root().parent
         dirs = []
         for gp in Preamble.graphicspath(self.index, self._path, self._live_reader):
             d = (book_dir / gp).resolve()
@@ -28698,7 +28980,7 @@ class MainWindow(QMainWindow):
                 "font 도구를 찾지 못했습니다. font.py(또는 font.exe)를 ndhmdWriter 와 같은 폴더에 두세요.\n\n찾아본 곳:\n"
                 + "\n".join(f"  {d}" for d in dirs))
             return
-        root = LabelIndex.book_files(self.index, self._path)[0]
+        root = self._doc_root()
         meta = book_dump_meta(self, root)
         klass = str(meta.get("class") or "")
         pre = str(meta.get("preamble") or "")
@@ -31361,6 +31643,10 @@ _EN = {
     'CJK 낫표(『』 「」)': 'CJK corner brackets (『』 「」)',
     '프랑스식 기메(«» ‹›)': 'French guillemets («» ‹›)',
     '작업공간 전환': 'Switch workspace',
+    'external 도구가 쓰는 파일 — {}': 'Used by an external tool — {0}',
+    '이 파일을 쓰는 원고를 찾지 못했습니다. 원고를 열고 다시 해 주세요.': 'No manuscript that uses this file was found. Open a manuscript and try again.',
+    '이 파일 형식은 주석 처리를 지원하지 않습니다.': 'Commenting is not supported for this file type.',
+    'setup 파일': 'a setup file',
     'Typst PDF 열기': 'Open Typst PDF',
     'Typst 변환 중입니다. 끝난 뒤 다시 열어 주세요.': 'Typst conversion is running. Open it again when it has finished.',
     'tblrDoumi를 찾지 못했습니다.': 'tblrDoumi was not found.',
