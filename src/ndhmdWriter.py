@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.21.15"
+__version__ = "0.21.16"
 
 from contextlib import contextmanager
 
@@ -4412,6 +4412,66 @@ class ResultsPanel(QTreeWidget):
 
 INCLUDE_LINE_RE = re.compile(r"^\s*\{\{([^{}\n]+?)\}\}\s*$")
 
+#: 범위 포함 `{{ex??.md;??=01-03,07,10-*}}` 의 `;` 뒤 (ndhmd4tex 와 같은 문법)
+_INCLUDE_RANGE_RE = re.compile(r"^(.*);\s*(\?+)=(.+)$")
+
+
+def is_structural_include(name: str) -> bool:
+    """서랍의 책 구조가 다루는 포함인가. `{{tex:파일}}`(날 LaTeX), 범위 포함, `{{=변수}}` 는
+    원고 하나를 가리키지 않으므로 아니다 — 이 줄들은 서랍 조작이 옮기거나 지우지 않는다."""
+    name = name.strip()
+    return not (name.startswith(("tex:", "=")) or _INCLUDE_RANGE_RE.match(name))
+
+
+def expand_include_range(name: str, base: Path):
+    """범위 포함을 파일 이름 목록으로 편다(`tex:` 접두어는 남는다). 범위 포함이 아니면 None,
+    펼 수 없으면(형식 오류·맞는 파일 없음) 빈 목록."""
+    m = _INCLUDE_RANGE_RE.match(name.strip())
+    if not m:
+        return None
+    pattern, mark, spec = m.group(1), m.group(2), m.group(3)
+    prefix = "tex:" if pattern.startswith("tex:") else ""
+    pattern = pattern[len(prefix):].strip()
+    if mark not in pattern:
+        return []
+    head, _, tail = pattern.partition(mark)
+    width, numbers = len(mark), []
+    for seg in spec.split(","):
+        seg = seg.strip()
+        opened = re.match(r"^(\d+)-\*$", seg)
+        closed = re.match(r"^(\d+)(?:-(\d+))?$", seg)
+        if opened:
+            target = base / pattern
+            number = re.compile(re.escape(target.name).replace(re.escape(mark), rf"(\d{{{width}}})", 1))
+            found = []
+            if target.parent.is_dir():
+                for f in target.parent.iterdir():
+                    hit = number.fullmatch(f.name)
+                    if hit and int(hit.group(1)) >= int(opened.group(1)):
+                        found.append(int(hit.group(1)))
+            if not found:
+                return []
+            numbers += sorted(found)
+        elif closed:
+            a, b = int(closed.group(1)), int(closed.group(2) or closed.group(1))
+            if a > b or b - a > 999:
+                return []
+            numbers += range(a, b + 1)
+        else:
+            return []
+    return [prefix + head + str(n).zfill(width) + tail for n in numbers]
+
+
+def missing_nonstructural(name: str, base: Path) -> list:
+    """`{{tex:…}}`·범위 포함에서 실제로 없는 것의 이름. `tex:` 는 하위 폴더 경로도 된다."""
+    if name.startswith("="):
+        return []
+    names = expand_include_range(name, base)
+    if names == []:
+        return [name]
+    return [n for n in (names or [name])
+            if not (base / (n[4:].strip() if n.startswith("tex:") else n)).is_file()]
+
 #: ndhmd4tex 의 COMMENT_RE 와 같은 규칙: 닫힌 `<!-- … -->` 만 주석이고(여러 줄 가능),
 #: 백틱 바로 옆의 것은 제외한다. 코드 펜스 안은 주석을 찾지 않는다.
 _MD_COMMENT_RE = re.compile(r"(?<!`)<!--.*?-->(?!`)", re.DOTALL)
@@ -4522,9 +4582,19 @@ class BookIndex:
         out = []
         for line in lines:
             m = INCLUDE_LINE_RE.match(line)
-            if m:
+            if m and is_structural_include(m.group(1)):
                 out.append(m.group(1).strip())
         return out
+
+    @staticmethod
+    def read_other_includes(path: Path) -> list:
+        """책 구조에 들지 않는 포함 줄(`{{tex:…}}`, 범위 포함)."""
+        try:
+            lines = mask_md_comments(read_manuscript(path), True).splitlines()
+        except (OSError, UnicodeDecodeError):
+            return []
+        return [m.group(1).strip() for m in map(INCLUDE_LINE_RE.match, lines)
+                if m and not is_structural_include(m.group(1))]
 
     def scan(self):
         files = list(self.ws.source_files())
@@ -4549,6 +4619,8 @@ class BookIndex:
                         kids.append(target)
                 else:
                     missing.append(name)
+            for name in self.read_other_includes(parent):
+                missing.extend(missing_nonstructural(name, parent.parent))
             resolved[parent] = (kids, missing)
 
         self.by_path = {}
@@ -4613,7 +4685,8 @@ class BookIndex:
             masked = lines
         keep, slot = [], None
         for line, mline in zip(lines, masked):
-            if INCLUDE_LINE_RE.match(mline):
+            m = INCLUDE_LINE_RE.match(mline)
+            if m and is_structural_include(m.group(1)):
                 if slot is None:
                     slot = len(keep)
                 continue
@@ -10536,6 +10609,17 @@ def flatten_all_includes(text: str, base_dir: Path, _depth: int = 0, _seen=None)
         if any(a <= m.start() < b for a, b in skip):
             return m.group(0)
         name = m.group(1).strip()
+        if name.startswith("="):
+            return m.group(0)
+        names = expand_include_range(name, base_dir)
+        if names and not name.startswith("tex:"):
+            parts, sub_missing = flatten_all_includes(
+                "\n\n".join(f"{{{{{n}}}}}" for n in names), base_dir, _depth, _seen)
+            missing.extend(sub_missing)
+            return parts
+        if name.startswith("tex:"):          # 날 LaTeX 은 펴지 않고 포함 줄로 남긴다
+            missing.extend(missing_nonstructural(name, base_dir))
+            return m.group(0)
         target = (base_dir / name).resolve()
         if target in _seen or not target.is_file():
             missing.append(name)
@@ -10553,6 +10637,23 @@ def flatten_all_includes(text: str, base_dir: Path, _depth: int = 0, _seen=None)
 
     new_text = INCLUDE_RE.sub(repl, text)
     return new_text, missing
+
+def rebase_tex_includes(text: str, base: Path, dest_dir: Path) -> str:
+    """내보낸 파일이 다른 폴더에 놓여도 `{{tex:파일}}` 이 같은 파일을 가리키게 경로를 고친다."""
+    skip = md_noninclude_spans(text)
+
+    def repl(m):
+        name = m.group(1).strip()
+        if not name.startswith("tex:") or any(a <= m.start() < b for a, b in skip):
+            return m.group(0)
+        target = name[4:].strip()
+        try:
+            rel = os.path.relpath(base / target, dest_dir).replace(os.sep, "/")
+        except ValueError:                  # Windows: 드라이브가 다르다
+            rel = str((base / target).resolve()).replace(os.sep, "/")
+        return "{{tex:" + rel + "}}"
+
+    return INCLUDE_RE.sub(repl, text)
 
 def find_all_references(win: "MainWindow"):
     """책 전체에서 [프리픽스라벨](예: [#mylabel], [page:mylabel]) 을
@@ -22582,6 +22683,7 @@ class MainWindow(QMainWindow):
         if not chosen:
             return
         dest = self._redirect_into_export_dir(Path(chosen))
+        merged = rebase_tex_includes(merged, root_file.parent, dest.parent)
         try:
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_text(merged, encoding="utf-8")

@@ -1,6 +1,6 @@
 ---
 title: ndhmdWriter 사용자 설명서 (참조편) — 초고
-author: ndhmdWriter 0.21.15 기준
+author: ndhmdWriter 0.21.16 기준
 toplevel: chapter
 setup: [articlelike.nmd,defaultnoto.nmd]
 classoption+: chapter
@@ -21,6 +21,7 @@ preamble+: |
   \setmonohangulfont{Noto Sans Mono CJK KR}
   \usepackage[a4]{fapapersize}
   \usepackage{extkswdash}
+  \usepackage{ninecolors}
   \AtBeginDocument{\chapterstyle{obmadsen}}
   \DeclareTblrTemplate{caption-tag}{default}{}
   \DeclareTblrTemplate{caption-sep}{default}{}
@@ -414,6 +415,7 @@ ksruncltex 최신판(rev5)의 `--missingchar`는 작업 폴더에 `ksruncltex_mi
 
 - **줄 전체가** `{{이름}}` 하나여야 한다(앞뒤 공백은 허용). 문장 속의 `{{…}}`, 한 줄에 둘 이상, 이름에 `{` `}`가 든 것은 포함으로 읽지 않는다.
 - 이름은 부모와 **같은 폴더**의 파일 이름이다. `/`나 `\`가 든 이름은 "하위 폴더 — 서랍 미지원"으로 보고 자식으로 넣지 않는다(`없는 포함`으로 센다).
+- **`{{tex:파일}}`과 범위 포함**(`{{sub??.md;??=01-03}}`)은 책 구조에 넣지 않는다(0.21.16). 가리키는 파일이 있으면 아무 표시가 없고, 없으면 `없는 포함`으로 센다. `{{tex:}}`는 하위 폴더 경로도 된다. 서랍에서 끌어 옮겨도 이 줄들은 제자리에 남는다. `한 개 파일로 내보내기`는 `{{tex:}}` 줄을 남기고 경로만 내보낸 위치에 맞게 고치며, 범위 포함은 펴서 넣는다.
 - 두 부모가 같은 파일을 포함하면 파일 이름순으로 앞선 부모만 인정되고 뒤쪽 줄은 조용히 무시된다.
 - 코드펜스 안의 `{{x}}` 줄도 포함으로 읽힌다〔확인 필요〕.
 - 포함 관계가 순환(A가 B를, B가 A를 포함)하면 두 파일이 모두 부모를 갖게 되어 서랍에서 **사라질 수 있다**〔확인 필요: 코드 추적 결과이며 실행해 보지는 못했다〕. 경고도 없다.
