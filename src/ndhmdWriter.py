@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.21.16"
+__version__ = "0.21.18"
 
 from contextlib import contextmanager
 
@@ -4412,15 +4412,301 @@ class ResultsPanel(QTreeWidget):
 
 INCLUDE_LINE_RE = re.compile(r"^\s*\{\{([^{}\n]+?)\}\}\s*$")
 
+# -- 문단 태그 (ndhmd4tex 0.38.0 의 `<!-- #이름 -->`) ----------------------------
+# 아래 함수들은 ndhmd4tex 0.38.1 의 것을 이름만 바꿔 옮겼다. 규칙을 고치려면 양쪽을 맞춘다.
+
+_TG_FENCE_OPEN_RE = re.compile(
+    r"^ {0,3}(`{3,})[ \t]*(\{=[a-zA-Z][a-zA-Z0-9_+-]*\}|[a-zA-Z0-9_-]*)[ \t]*$")
+_TG_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,})[ \t]*$")
+_TG_ENV_RE = re.compile(r"^(:{3,})[ \t]*(.*)$")
+TG_MARK_RE = re.compile(r"^[ \t]*<!--[ \t]*(/?)#([^\s>]*)[ \t]*-->[ \t]*$")
+_TG_HEADING_RE = re.compile(r"^(#{1,6})[ \t]+(.*?)[ \t]*#*[ \t]*$")
+_TG_HEADING_ID_RE = re.compile(r"[ \t]*\{#([^\s}]+)\}[ \t]*$")
+
+
+class ParaTagError(Exception):
+    pass
+
+
+def split_include_tag(raw_name):
+    """`파일.md#태그` 를 (파일, 태그) 로 나눈다. 태그가 없으면 (raw_name, None).
+    `tex:` 포함과 배치 범위(`;`)는 태그를 받지 않는다."""
+    if raw_name.startswith("tex:") or ";" in raw_name or "#" not in raw_name:
+        return raw_name, None
+    name, _, tag = raw_name.rpartition("#")
+    name, tag = name.strip(), tag.strip()
+    if not name or not tag:
+        return raw_name, None
+    return name, tag
+
+
+def tg_fenced_lines(lines):
+    """코드 펜스 안(펜스 줄 포함)의 줄 번호 집합."""
+    fenced, in_fence, flen = set(), False, 0
+    for i, ln in enumerate(lines):
+        if in_fence:
+            fenced.add(i)
+            m = _TG_FENCE_CLOSE_RE.match(ln)
+            if m and len(m.group(1)) >= flen:
+                in_fence = False
+            continue
+        m = _TG_FENCE_OPEN_RE.match(ln)
+        if m:
+            in_fence, flen = True, len(m.group(1))
+            fenced.add(i)
+    return fenced
+
+
+def tg_env_close(lines, i, fenced):
+    """lines[i] 가 `:::{…}` 여는 줄일 때 짝이 되는 닫는 줄의 번호(없으면 마지막 줄)."""
+    depth = 0
+    for k in range(i, len(lines)):
+        if k in fenced:
+            continue
+        m = _TG_ENV_RE.match(lines[k])
+        if not m:
+            continue
+        if m.group(2).strip():
+            depth += 1
+        else:
+            depth -= 1
+            if depth == 0:
+                return k
+    return len(lines) - 1
+
+
+def tg_heading_of(line):
+    m = _TG_HEADING_RE.match(line)
+    if not m:
+        return None
+    text = m.group(2).strip()
+    hid = None
+    mi = _TG_HEADING_ID_RE.search(text)
+    if mi:
+        hid = mi.group(1)
+        text = text[:mi.start()].strip()
+    return len(m.group(1)), text, hid
+
+
+def tg_block_end(lines, i, fenced):
+    """lines[i] 에서 시작하는 블록의 끝(배타적). 제목은 절 전체, 펜스·환경은 닫는 줄까지,
+    그 밖에는 빈 줄 앞까지."""
+    n = len(lines)
+    if i in fenced:
+        k = i
+        while k < n and k in fenced:
+            k += 1
+        return k
+    h = tg_heading_of(lines[i])
+    if h:
+        k = i + 1
+        while k < n:
+            if k not in fenced:
+                h2 = tg_heading_of(lines[k])
+                if h2 and h2[0] <= h[0]:
+                    break
+            k += 1
+        return k
+    if _TG_ENV_RE.match(lines[i]) and _TG_ENV_RE.match(lines[i]).group(2).strip():
+        return tg_env_close(lines, i, fenced) + 1
+    k = i
+    while k < n and lines[k].strip() and not (k in fenced and k != i):
+        k += 1
+    return k
+
+
+def tg_events(lines, fenced):
+    """[(줄, 닫는표지인가, 이름)] — 펜스 밖의 표지만."""
+    ev = []
+    for i, ln in enumerate(lines):
+        if i in fenced:
+            continue
+        m = TG_MARK_RE.match(ln)
+        if m:
+            ev.append((i, bool(m.group(1)), m.group(2)))
+    return ev
+
+
+def tg_strip_markers(seg, fenced_offset_lines=None):
+    out, fenced = [], tg_fenced_lines(seg)
+    for i, ln in enumerate(seg):
+        if i not in fenced and TG_MARK_RE.match(ln):
+            continue
+        out.append(ln)
+    while out and not out[0].strip():
+        out.pop(0)
+    while out and not out[-1].strip():
+        out.pop()
+    return out
+
+
+def list_tags_of(body):
+    """본문의 태그 목록: [(이름, 종류('표지'|'제목'), 줄(0기준), 미리보기)]."""
+    lines = body.split("\n")
+    fenced = tg_fenced_lines(lines)
+    res, seen = [], set()
+    for i, close, name in tg_events(lines, fenced):
+        if close or not name or name in seen:
+            continue
+        seen.add(name)
+        j = i + 1
+        while j < len(lines) and (not lines[j].strip() or TG_MARK_RE.match(lines[j])):
+            j += 1
+        prev = lines[j].strip()[:40] if j < len(lines) else ""
+        res.append((name, "표지", i, prev))
+    for i, ln in enumerate(lines):
+        if i in fenced:
+            continue
+        h = tg_heading_of(ln)
+        if h:
+            res.append((h[2] or h[1], "제목", i, ln.strip()[:40]))
+    return res
+
+
+def select_tag(body, tag, raw_name=""):
+    """본문에서 태그 구간만 골라 돌려준다. 없으면 ParaTagError."""
+    if tag.startswith("="):
+        raise ParaTagError(f"{{{{{raw_name}}}}}: 반복 변수 '{tag[1:]}' 을(를) `:::{{for}}` 밖에서 썼습니다.")
+    lines = body.split("\n")
+    fenced = tg_fenced_lines(lines)
+    ev = tg_events(lines, fenced)
+    for i, close, name in ev:
+        if close or name != tag:
+            continue
+        end_i = next((k for k, c, nm in ev if c and nm == tag and k > i), None)
+        if end_i is not None:
+            seg = lines[i + 1:end_i]
+        else:
+            j = i + 1
+            while j < len(lines) and (not lines[j].strip() or (j not in fenced and TG_MARK_RE.match(lines[j]))):
+                j += 1
+            if j < len(lines) and j not in fenced and tg_heading_of(lines[j]) is not None:
+                seg = [lines[j]]         # 표지 바로 뒤의 제목은 그 줄만 태그한다(절 전체는 닫는 표지로)
+            else:
+                seg = lines[j:tg_block_end(lines, j, fenced)] if j < len(lines) else []
+        seg = tg_strip_markers(seg)
+        if not seg:
+            raise ParaTagError(f"{{{{{raw_name}}}}}: 태그 '{tag}' 의 내용이 비어 있습니다.")
+        return "\n".join(seg)
+    for i, ln in enumerate(lines):
+        if i in fenced:
+            continue
+        h = tg_heading_of(ln)
+        if h and (h[2] == tag or h[1] == tag):
+            seg = tg_strip_markers(lines[i:tg_block_end(lines, i, fenced)])
+            return "\n".join(seg)
+    avail = [t[0] for t in list_tags_of(body) if t[0]]
+    shown = ", ".join(avail[:12]) + (" …" if len(avail) > 12 else "")
+    raise ParaTagError(f"{{{{{raw_name}}}}}: 태그 '{tag}' 을(를) 찾지 못했습니다. 있는 태그: {shown or '(없음)'}")
+
+def next_serial_tag(lines) -> str:
+    """`--autotag` 와 같은 규칙의 다음 일련번호(t001 …)."""
+    top = 0
+    for ln in lines:
+        m = TG_MARK_RE.match(ln)
+        if m and not m.group(1):
+            mm = re.fullmatch(r"t(\d+)", m.group(2))
+            if mm:
+                top = max(top, int(mm.group(1)))
+    return f"t{top + 1:03d}"
+
+
+def plan_paragraph_tag(lines, first: int, last: int):
+    """first..last(0 기준, 선택이 없으면 같은 줄)에 달 태그의 자리.
+    (여는 표지를 넣을 줄, 닫는 표지를 넣을 줄 또는 None, 이미 붙은 이름 또는 None).
+    달 수 없는 자리면 ParaTagError."""
+    n = len(lines)
+    fenced = tg_fenced_lines(lines)
+    while first <= last and not lines[first].strip():
+        first += 1
+    while last >= first and not lines[last].strip():
+        last -= 1
+    if first > last:
+        raise ParaTagError("태그를 달 문단에 커서를 두세요.")
+    if first < n and lines[0].strip() == "---":
+        close = next((k for k in range(1, n) if lines[k].strip() == "---"), 0)
+        if first <= close:
+            raise ParaTagError("front matter 안에는 태그를 달 수 없습니다.")
+    if TG_MARK_RE.match(lines[first]) and first == last:
+        raise ParaTagError("태그 표지 줄입니다. 문단에 커서를 두세요.")
+
+    def block_start(i):
+        if i in fenced:
+            open_at = None
+            flen = 0
+            for k in range(i + 1):               # 이 줄을 품은 펜스의 여는 줄
+                if open_at is None:
+                    m = _TG_FENCE_OPEN_RE.match(lines[k])
+                    if m:
+                        open_at, flen = k, len(m.group(1))
+                else:
+                    m = _TG_FENCE_CLOSE_RE.match(lines[k])
+                    if m and len(m.group(1)) >= flen and k < i:
+                        open_at = None
+            return i if open_at is None else open_at
+        env = _TG_ENV_RE.match(lines[i])
+        if env and not env.group(2).strip():     # 환경의 닫는 줄이면 여는 줄로
+            for k in range(i - 1, -1, -1):
+                m = _TG_ENV_RE.match(lines[k])
+                if (k not in fenced and m and m.group(2).strip()
+                        and tg_env_close(lines, k, fenced) == i):
+                    return k
+        if env or tg_heading_of(lines[i]):
+            return i
+        while i > 0:
+            prev = lines[i - 1]
+            if (not prev.strip() or i - 1 in fenced or TG_MARK_RE.match(prev)
+                    or tg_heading_of(prev) or _TG_ENV_RE.match(prev)):
+                break
+            i -= 1
+        return i
+
+    def natural_end(i):
+        """사용자가 '이 블록'으로 보는 범위의 끝(배타적)."""
+        if tg_heading_of(lines[i]) and i not in fenced:
+            return i + 1
+        env = _TG_ENV_RE.match(lines[i])
+        if i in fenced or (env and env.group(2).strip()):
+            return tg_block_end(lines, i, fenced)
+        k = i + 1
+        while k < n and lines[k].strip() and not (
+                k in fenced or TG_MARK_RE.match(lines[k]) or tg_heading_of(lines[k])
+                or _TG_ENV_RE.match(lines[k])):
+            k += 1
+        return k
+
+    start = block_start(first)
+    end = natural_end(start)
+    close_at = None
+    if last >= end:                                # 여러 블록을 골랐다 — 여닫는 표지로 감싼다
+        close_at = max(natural_end(block_start(last)), last + 1)
+    elif not (tg_heading_of(lines[start]) and start not in fenced):
+        # ndhmd4tex 는 표지 뒤 빈 줄까지를 블록으로 본다. 닫는 `:::` 따위가 빈 줄 없이
+        # 붙어 있으면 딸려 가므로 닫는 표지로 끝을 정한다.
+        if tg_block_end(lines, start, fenced) > end:
+            close_at = end
+    k = start - 1
+    while k >= 0 and not lines[k].strip():
+        k -= 1
+    old = None
+    if k >= 0:
+        m = TG_MARK_RE.match(lines[k])
+        if m and not m.group(1) and k not in fenced:
+            old = m.group(2) or None
+    return start, close_at, old
+
+
 #: 범위 포함 `{{ex??.md;??=01-03,07,10-*}}` 의 `;` 뒤 (ndhmd4tex 와 같은 문법)
 _INCLUDE_RANGE_RE = re.compile(r"^(.*);\s*(\?+)=(.+)$")
 
 
 def is_structural_include(name: str) -> bool:
-    """서랍의 책 구조가 다루는 포함인가. `{{tex:파일}}`(날 LaTeX), 범위 포함, `{{=변수}}` 는
-    원고 하나를 가리키지 않으므로 아니다 — 이 줄들은 서랍 조작이 옮기거나 지우지 않는다."""
+    """서랍의 책 구조가 다루는 포함인가. `{{tex:파일}}`(날 LaTeX), 범위 포함, `{{파일#태그}}`(일부만),
+    `{{=변수}}` 는 원고 하나를 통째로 가리키지 않으므로 아니다 — 이 줄들은 서랍 조작이 옮기거나
+    지우지 않는다."""
     name = name.strip()
-    return not (name.startswith(("tex:", "=")) or _INCLUDE_RANGE_RE.match(name))
+    return not (name.startswith(("tex:", "=")) or _INCLUDE_RANGE_RE.match(name)
+                or split_include_tag(name)[1] is not None)
 
 
 def expand_include_range(name: str, base: Path):
@@ -4463,8 +4749,20 @@ def expand_include_range(name: str, base: Path):
 
 
 def missing_nonstructural(name: str, base: Path) -> list:
-    """`{{tex:…}}`·범위 포함에서 실제로 없는 것의 이름. `tex:` 는 하위 폴더 경로도 된다."""
+    """`{{tex:…}}`·범위 포함·`{{파일#태그}}` 에서 실제로 없는 것의 이름. 하위 폴더 경로도 된다."""
     if name.startswith("="):
+        return []
+    part, tag = split_include_tag(name)
+    if tag is not None:
+        target = base / part
+        if not target.is_file():
+            return [name]
+        if tag.startswith("="):          # `:::{for}` 의 반복 변수
+            return []
+        try:
+            select_tag(FRONTMATTER_RE.sub("", read_manuscript(target), count=1), tag, name)
+        except (OSError, UnicodeDecodeError, ParaTagError):
+            return [name]
         return []
     names = expand_include_range(name, base)
     if names == []:
@@ -5699,6 +5997,33 @@ class LabelHit:
     path: Path
 
 
+def tag_line_span(lines: list, tag: str):
+    """`파일#태그` 가 가져가는 줄 범위 (a, b) — 0 기준, b 는 배타적. 없으면 None.
+    select_tag 와 같은 규칙이며, 원본 파일의 줄 번호를 그대로 쓴다."""
+    fenced = tg_fenced_lines(lines)
+    events = tg_events(lines, fenced)
+    n = len(lines)
+    for i, close, name in events:
+        if close or name != tag:
+            continue
+        end = next((k for k, c, nm in events if c and nm == tag and k > i), None)
+        if end is not None:
+            return i + 1, end
+        j = i + 1
+        while j < n and (not lines[j].strip() or (j not in fenced and TG_MARK_RE.match(lines[j]))):
+            j += 1
+        if j >= n:
+            return None
+        if j not in fenced and tg_heading_of(lines[j]) is not None:
+            return j, j + 1
+        return j, tg_block_end(lines, j, fenced)
+    for i, ln in enumerate(lines):
+        h = None if i in fenced else tg_heading_of(ln)
+        if h and tag in (h[1], h[2]):
+            return i, tg_block_end(lines, i, fenced)
+    return None
+
+
 class LabelIndex:
     r"""원고에서 참조점(라벨)을 긁어모은다.
 
@@ -5834,6 +6159,63 @@ class LabelIndex:
                 add(m.group(1), "raw", no, line)
 
         return hits
+
+    @staticmethod
+    def partial_sources(files: list, live_path: Path = None, live_lines: list = None) -> list:
+        """책 구조에 들지 않고 일부만(`{{파일#태그}}`) 또는 범위(`{{ch??.md;??=1-3}}`)로
+        포함되는 파일들 [(path, 줄 목록)]. 가져오지 않는 줄은 빈 줄로 바꿔 줄 번호를 지킨다.
+        files(책 파일)에 통째로 든 것은 뺀다. live_path 는 디스크 대신 live_lines 를 읽는다."""
+        whole = {p.resolve() for p in files}
+        cache: dict = {}
+        keep: dict = {}                       # path → 가져오는 줄 번호 집합
+
+        def lines_of(path):
+            if path not in cache:
+                if live_path is not None and path == live_path.resolve():
+                    cache[path] = list(live_lines)
+                else:
+                    try:
+                        cache[path] = read_manuscript(path).splitlines()
+                    except (OSError, UnicodeDecodeError):
+                        cache[path] = []
+            return cache[path]
+
+        def follow(owner: Path, lines: list, base: Path):
+            masked = mask_md_comments("\n".join(lines), True).splitlines()
+            for line in masked:
+                m = INCLUDE_LINE_RE.match(line)
+                name = m.group(1).strip() if m else ""
+                if not name or name.startswith(("tex:", "=")) or is_structural_include(name):
+                    continue
+                part, tag = split_include_tag(name)
+                for one in (expand_include_range(name, base) or []) if tag is None else [part]:
+                    add((base / one).resolve(), tag, base)
+
+        def add(path: Path, tag, base: Path):
+            if path in whole or not path.is_file():
+                return
+            lines = lines_of(path)
+            span = None
+            if tag is not None and not tag.startswith("="):   # `#=변수` 는 어느 태그일지 몰라 전체
+                head = 0
+                if lines and FRONTMATTER_OPEN_RE.match(lines[0]):
+                    head = next((j + 1 for j in range(1, len(lines))
+                                 if FRONTMATTER_CLOSE_RE.match(lines[j])), 0)
+                found = tag_line_span(lines[head:], tag)
+                if found is None:
+                    return
+                span = (found[0] + head, found[1] + head)
+            wanted = set(range(*span)) if span else set(range(len(lines)))
+            new = wanted - keep.get(path, set())
+            if not new:
+                return                        # 순환 포함도 여기서 멈춘다
+            keep.setdefault(path, set()).update(new)
+            follow(path, [ln if i in new else "" for i, ln in enumerate(lines)], base)
+
+        for path in files:
+            follow(path, lines_of(path.resolve()), path.parent)
+        return [(p, [ln if i in wanted else "" for i, ln in enumerate(cache[p])])
+                for p, wanted in keep.items()]
 
     @staticmethod
     def book_files(index: BookIndex, current: Path) -> list:
@@ -10620,7 +11002,10 @@ def flatten_all_includes(text: str, base_dir: Path, _depth: int = 0, _seen=None)
         if name.startswith("tex:"):          # 날 LaTeX 은 펴지 않고 포함 줄로 남긴다
             missing.extend(missing_nonstructural(name, base_dir))
             return m.group(0)
-        target = (base_dir / name).resolve()
+        part, tag = split_include_tag(name)
+        if tag is not None and tag.startswith("="):
+            return m.group(0)
+        target = (base_dir / part).resolve()
         if target in _seen or not target.is_file():
             missing.append(name)
             return m.group(0)
@@ -10630,8 +11015,15 @@ def flatten_all_includes(text: str, base_dir: Path, _depth: int = 0, _seen=None)
             missing.append(name)
             return m.group(0)
         sub_text = FRONTMATTER_RE.sub("", sub_text, count=1)
+        if tag is not None:
+            try:
+                sub_text = select_tag(sub_text, tag, name)
+            except ParaTagError:
+                missing.append(name)
+                return m.group(0)
         expanded, sub_missing = flatten_all_includes(
-            sub_text, target.parent, _depth + 1, _seen | {target})
+            sub_text, target.parent, _depth + 1,
+            _seen if tag is not None else _seen | {target})
         missing.extend(sub_missing)
         return expanded
 
@@ -10677,6 +11069,9 @@ def find_all_references(win: "MainWindow"):
         else:
             hits = LabelIndex.scan_file(path)
         declared.update(h.label for h in hits)
+    for path, lines in LabelIndex.partial_sources(
+            files, win._path, win.editor.toPlainText().splitlines()):
+        declared.update(h.label for h in LabelIndex.scan_lines(lines, path))
 
     refs = []
     for path in files:
@@ -22240,6 +22635,10 @@ class MainWindow(QMainWindow):
         act(m, "메모(&M)…", "Ctrl+Alt+M", self.open_note_panel)
         act(m, "약어 슬롯(&Y)…", "Ctrl+Alt+Y", self.open_slot_dialog)
         act(m, "AI 도우미 설정(실험)…", None, self.open_ai_settings)
+        tag_menu = m.addMenu("문단 태그(&G)")
+        act(tag_menu, "이 문단에 태그 달기…", None, self.tag_paragraph)
+        act(tag_menu, "태그 일괄 달기…", None, self.autotag_dialog)
+        act(tag_menu, "태그 목록…", None, self.paragraph_tag_list)
         self._norm_menu = m.addMenu("글자 정규화(&N)")
         self.fill_normalize_menu(self._norm_menu)
         self._ext_menu = m.addMenu("외부 도구(&Z)")
@@ -24982,8 +25381,15 @@ class MainWindow(QMainWindow):
             files = [self._path]
 
         total = 0
+        partial = {}
+        if self.wing.is_book():
+            partial = dict(LabelIndex.partial_sources(
+                files, self._path, self.editor.toPlainText().splitlines()))
+        files = list(files) + list(partial)
         for path in files:
-            if path == self._path:
+            if path in partial:
+                hits = LabelIndex.scan_lines(partial[path], path)
+            elif path == self._path:
                 # 열려 있는 파일은 디스크가 아니라 편집창에서 읽는다.
                 # 방금 적은 라벨이 저장 전에도 보여야 한다.
                 hits = LabelIndex.scan_lines(
@@ -25026,8 +25432,13 @@ class MainWindow(QMainWindow):
         책 전체(포함 파일 포함)에서 찾고, 열린 파일은 편집창의 내용으로 읽는다."""
         if self._path is None:
             return
-        for path in LabelIndex.book_files(self.index, self._path):
-            if path == self._path:
+        files = LabelIndex.book_files(self.index, self._path)
+        partial = dict(LabelIndex.partial_sources(
+            files, self._path, self.editor.toPlainText().splitlines()))
+        for path in [*files, *partial]:
+            if path in partial:
+                hits = LabelIndex.scan_lines(partial[path], path)
+            elif path == self._path:
                 hits = LabelIndex.scan_lines(
                     self.editor.toPlainText().splitlines(), path)
             else:
@@ -25098,6 +25509,9 @@ class MainWindow(QMainWindow):
                 path, line = keys[key]
                 out.append((path, line, 0))
             return out
+        if kind == "label":
+            book_lines = book_lines + LabelIndex.partial_sources(
+                [p for p, _ in book_lines], self._path, self.editor.toPlainText().splitlines())
         for path, lines in book_lines:
             if kind == "label":
                 out += [(path, h.line, 0) for h in LabelIndex.scan_lines(lines, path) if h.label == key]
@@ -25710,6 +26124,191 @@ class MainWindow(QMainWindow):
         self.refresh_drawer()
 
     # -- 마크업 점검 -------------------------------------------------------------
+
+    # -- 문단 태그 ----------------------------------------------------------
+
+    def _tag_target(self, title: str) -> bool:
+        if self._path is None or self._is_code() or self._path.suffix.lower() not in Workspace.SUFFIXES:
+            QMessageBox.information(self, title, "먼저 원고를 열어 주세요.")
+            return False
+        return True
+
+    def tag_paragraph(self):
+        title = "이 문단에 태그 달기"
+        if not self._tag_target(title):
+            return
+        ed = self.editor
+        doc, cur = ed.document(), ed.textCursor()
+        lines = doc.toPlainText().split("\n")
+        first = doc.findBlock(cur.selectionStart()).blockNumber()
+        last_block = doc.findBlock(cur.selectionEnd())
+        last = last_block.blockNumber()
+        if last > first and cur.selectionEnd() == last_block.position():
+            last -= 1
+        try:
+            start, close_at, old = plan_paragraph_tag(lines, first, last)
+        except ParaTagError as e:
+            QMessageBox.information(self, title, str(e))
+            return
+        if old is not None:
+            QMessageBox.information(self, title, f"이 문단에는 이미 태그 #{old} 이(가) 있습니다.")
+            return
+        name, ok = QInputDialog.getText(
+            self, title, "태그 이름:", QLineEdit.Normal, next_serial_tag(lines))
+        name = name.strip().lstrip("#")
+        if not ok or not name:
+            return
+        if re.search(r"[\s>{}]", name) or name.startswith(("/", "=")):
+            QMessageBox.warning(self, title, "태그 이름에는 빈칸, > { } 를 쓸 수 없고 / = 로 시작할 수 없습니다.")
+            return
+        if any(not close and nm == name for _i, close, nm in tg_events(lines, tg_fenced_lines(lines))):
+            QMessageBox.warning(self, title, f"태그 #{name} 이(가) 이 파일에 이미 있습니다.")
+            return
+        edit = QTextCursor(doc)
+        edit.beginEditBlock()
+        if close_at is not None:                 # 뒤에서부터 넣어야 앞의 줄 번호가 그대로다
+            after = doc.findBlockByNumber(close_at - 1)
+            edit.setPosition(after.position() + after.length() - 1)
+            edit.insertText(f"\n<!-- /#{name} -->")
+        edit.setPosition(doc.findBlockByNumber(start).position())
+        edit.insertText(f"<!-- #{name} -->\n")
+        edit.endEditBlock()
+        self.statusBar().showMessage(f"태그 #{name} 을(를) 달았습니다.", 3000)
+
+    def autotag_dialog(self):
+        title = "태그 일괄 달기"
+        if not self._tag_target(title) or not self._ensure_tool():
+            return
+        choices = [("빈 표지 <!-- # --> 에 번호 채우기", "fill"),
+                   ("제목을 뺀 모든 블록에 달기", "blocks"),
+                   ("제목을 포함한 모든 블록에 달기", "all")]
+        labels = [_T(c[0]) for c in choices]
+        picked, ok = QInputDialog.getItem(self, title, "방식:", labels, 0, False)
+        if not ok:
+            return
+        mode = choices[labels.index(picked)][1]
+        text = self.editor.toPlainText()
+        new, count, error = self._run_autotag(text, mode)
+        if error:
+            QMessageBox.warning(self, title, f"ndhmd4tex 를 돌리지 못했습니다(0.38.0 이상이 필요합니다).\n\n{error}")
+            return
+        if not count:
+            QMessageBox.information(self, title, "달 태그가 없습니다.")
+            return
+        if QMessageBox.question(
+                self, title, f"태그 {count}개를 답니다. 계속할까요?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.Yes) != QMessageBox.Yes:
+            return
+        self._apply_line_changes(new)
+        self.statusBar().showMessage(f"태그 {count}개를 달았습니다.", 3000)
+
+    def _run_autotag(self, text: str, mode: str):
+        """편집창 내용의 임시 복사본에 --autotag 를 돌린다. (새 글, 태그 수, 오류 글)."""
+        with tempfile.TemporaryDirectory() as folder:
+            copy = Path(folder) / "autotag.md"
+            copy.write_text(text, encoding="utf-8", newline="")
+            cmd = self.tool_cmd([f"--autotag={mode}", str(copy)])
+            if cmd is None:
+                return text, 0, "ndhmd4tex"
+            proc = QProcess(self)
+            proc.setWorkingDirectory(folder)
+            proc.setProcessChannelMode(QProcess.MergedChannels)
+            proc.start(cmd[0], cmd[1:])
+            if not proc.waitForFinished(20000):
+                proc.kill()
+                proc.waitForFinished(2000)
+                return text, 0, proc.errorString()
+            output = bytes(proc.readAllStandardOutput()).decode("utf-8", "replace")
+            if proc.exitStatus() != QProcess.NormalExit or proc.exitCode() != 0:
+                return text, 0, output.strip()[-600:]
+            new = copy.read_text(encoding="utf-8")
+        count = len(re.findall(r"(?m)^(?:\[ndhmd\] )?\s*\d+행\s+#t\d+\s*$", output))
+        return new, count, None
+
+    def _apply_line_changes(self, new: str):
+        """편집창을 new 로 바꾸되 달라진 줄만 고친다(커서·접힘 유지, 실행 취소 한 번)."""
+        doc = self.editor.document()
+        old_lines, new_lines = doc.toPlainText().split("\n"), new.split("\n")
+        ops = difflib.SequenceMatcher(None, old_lines, new_lines, autojunk=False).get_opcodes()
+        edit = QTextCursor(doc)
+        edit.beginEditBlock()
+        for kind, a, b, c, d in reversed(ops):
+            if kind == "equal":
+                continue
+            chunk = "\n".join(new_lines[c:d])
+            if a == b:                                   # 끼워 넣기
+                if a < len(old_lines):
+                    edit.setPosition(doc.findBlockByNumber(a).position())
+                    edit.insertText(chunk + "\n")
+                else:
+                    edit.movePosition(QTextCursor.End)
+                    edit.insertText("\n" + chunk)
+                continue
+            tail = doc.findBlockByNumber(b - 1)
+            edit.setPosition(doc.findBlockByNumber(a).position())
+            edit.setPosition(tail.position() + tail.length() - 1, QTextCursor.KeepAnchor)
+            edit.insertText(chunk)
+        edit.endEditBlock()
+
+    def paragraph_tag_list(self):
+        title = "문단 태그 목록"
+        if not self._tag_target(title):
+            return
+        text = self.editor.toPlainText()
+        body = FRONTMATTER_RE.sub("", text, count=1)
+        offset = text[:len(text) - len(body)].count("\n")
+        rows = sorted(list_tags_of(body), key=lambda r: r[2])
+        if not rows:
+            QMessageBox.information(self, title, "태그가 없습니다.")
+            return
+        name = (self.workspace.relative(self._path) if self.workspace and self.workspace.contains(self._path)
+                else self._path.name).replace(os.sep, "/")
+        dlg = QDialog(self)
+        dlg.setWindowTitle(title)
+        dlg.resize(560, 420)
+        box = QVBoxLayout(dlg)
+        tree = QTreeWidget()
+        tree.setRootIsDecorated(False)
+        tree.setHeaderLabels([_T("행"), _T("종류"), _T("태그"), _T("내용")])
+        for tag, kind, line, preview in rows:
+            it = QTreeWidgetItem(tree, [str(line + offset + 1), _T("제목 줄" if kind == "제목" else kind), "#" + tag, preview])
+            it.setData(0, Qt.UserRole, (tag, line + offset))
+        for col in range(3):
+            tree.resizeColumnToContents(col)
+        tree.setCurrentItem(tree.topLevelItem(0))
+        box.addWidget(tree)
+        buttons = QHBoxLayout()
+        go, copy, close = QPushButton("이동"), QPushButton("포함 구문 복사"), QPushButton("닫기")
+        for b in (go, copy):
+            buttons.addWidget(b)
+        buttons.addStretch(1)
+        buttons.addWidget(close)
+        box.addLayout(buttons)
+
+        def jump():
+            it = tree.currentItem()
+            if it is None:
+                return
+            block = self.editor.document().findBlockByNumber(it.data(0, Qt.UserRole)[1])
+            cursor = QTextCursor(block)
+            self.editor.setTextCursor(cursor)
+            self.editor.centerCursor()
+            dlg.accept()
+            self.editor.setFocus()
+
+        def put():
+            it = tree.currentItem()
+            if it is None:
+                return
+            clip = "{{%s#%s}}" % (name, it.data(0, Qt.UserRole)[0])
+            QApplication.clipboard().setText(clip)
+            self.statusBar().showMessage(f"복사했습니다: {clip}", 3000)
+
+        go.clicked.connect(jump)
+        copy.clicked.connect(put)
+        close.clicked.connect(dlg.reject)
+        tree.itemDoubleClicked.connect(lambda *_: jump())
+        dlg.exec()
 
     def run_lint(self):
         """ndhmd4tex --lint 를 돌려 결과를 아래 패널에 붙인다.
@@ -31745,6 +32344,37 @@ _EN = {
     'CJK 낫표(『』 「」)': 'CJK corner brackets (『』 「」)',
     '프랑스식 기메(«» ‹›)': 'French guillemets («» ‹›)',
     '작업공간 전환': 'Switch workspace',
+    '문단 태그(&G)': 'Paragraph Ta&gs',
+    '이 문단에 태그 달기…': 'Tag This Paragraph…',
+    '이 문단에 태그 달기': 'Tag This Paragraph',
+    '태그 일괄 달기…': 'Auto-tag…',
+    '태그 일괄 달기': 'Auto-tag',
+    '태그 목록…': 'Tag List…',
+    '문단 태그 목록': 'Paragraph Tags',
+    '태그 이름:': 'Tag name:',
+    '태그를 달 문단에 커서를 두세요.': 'Put the cursor in the paragraph to tag.',
+    'front matter 안에는 태그를 달 수 없습니다.': 'Tags cannot be placed inside front matter.',
+    '태그 표지 줄입니다. 문단에 커서를 두세요.': 'This is a tag marker line. Put the cursor in a paragraph.',
+    '이 문단에는 이미 태그 #{} 이(가) 있습니다.': 'This paragraph is already tagged #{0}.',
+    '태그 이름에는 빈칸, > { } 를 쓸 수 없고 / = 로 시작할 수 없습니다.': 'A tag name cannot contain spaces or > { }, or start with / or =.',
+    '태그 #{} 이(가) 이 파일에 이미 있습니다.': 'Tag #{0} already exists in this file.',
+    '태그 #{} 을(를) 달았습니다.': 'Added tag #{0}.',
+    '빈 표지 <!-- # --> 에 번호 채우기': 'Number the empty markers <!-- # -->',
+    '제목을 뺀 모든 블록에 달기': 'Tag every block except headings',
+    '제목을 포함한 모든 블록에 달기': 'Tag every block including headings',
+    '방식:': 'Mode:',
+    'ndhmd4tex 를 돌리지 못했습니다(0.38.0 이상이 필요합니다).\n\n{}': 'Could not run ndhmd4tex (0.38.0 or later is required).\n\n{0}',
+    '달 태그가 없습니다.': 'There is nothing to tag.',
+    '태그 {}개를 답니다. 계속할까요?': '{0} tags will be added. Continue?',
+    '태그 {}개를 달았습니다.': 'Added {0} tags.',
+    '태그가 없습니다.': 'There are no tags.',
+    '포함 구문 복사': 'Copy Include',
+    '종류': 'Kind',
+    '내용': 'Text',
+    '표지': 'marker',
+    '이동': 'Go',
+    '제목 줄': 'heading',
+    '복사했습니다: {}': 'Copied: {0}',
     'external 도구가 쓰는 파일 — {}': 'Used by an external tool — {0}',
     '이 파일을 쓰는 원고를 찾지 못했습니다. 원고를 열고 다시 해 주세요.': 'No manuscript that uses this file was found. Open a manuscript and try again.',
     '이 파일 형식은 주석 처리를 지원하지 않습니다.': 'Commenting is not supported for this file type.',
