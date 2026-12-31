@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.21.18"
+__version__ = "0.21.19"
 
 from contextlib import contextmanager
 
@@ -4415,8 +4415,7 @@ INCLUDE_LINE_RE = re.compile(r"^\s*\{\{([^{}\n]+?)\}\}\s*$")
 # -- 문단 태그 (ndhmd4tex 0.38.0 의 `<!-- #이름 -->`) ----------------------------
 # 아래 함수들은 ndhmd4tex 0.38.1 의 것을 이름만 바꿔 옮겼다. 규칙을 고치려면 양쪽을 맞춘다.
 
-_TG_FENCE_OPEN_RE = re.compile(
-    r"^ {0,3}(`{3,})[ \t]*(\{=[a-zA-Z][a-zA-Z0-9_+-]*\}|[a-zA-Z0-9_-]*)[ \t]*$")
+_TG_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,})[ \t]*([^`]*)$")
 _TG_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,})[ \t]*$")
 _TG_ENV_RE = re.compile(r"^(:{3,})[ \t]*(.*)$")
 TG_MARK_RE = re.compile(r"^[ \t]*<!--[ \t]*(/?)#([^\s>]*)[ \t]*-->[ \t]*$")
@@ -4773,8 +4772,8 @@ def missing_nonstructural(name: str, base: Path) -> list:
 #: ndhmd4tex 의 COMMENT_RE 와 같은 규칙: 닫힌 `<!-- … -->` 만 주석이고(여러 줄 가능),
 #: 백틱 바로 옆의 것은 제외한다. 코드 펜스 안은 주석을 찾지 않는다.
 _MD_COMMENT_RE = re.compile(r"(?<!`)<!--.*?-->(?!`)", re.DOTALL)
-_MD_FENCE_OPEN_RE = re.compile(      # ndhmd4tex 와 같은 규칙(```{=latex} 같은 raw 블록 포함)
-    r"^ {0,3}(`{3,})[ \t]*(\{=[a-zA-Z][a-zA-Z0-9_+-]*\}|[a-zA-Z0-9_-]*)[ \t]*$")
+#: ndhmd4tex 0.38.3 의 _FENCE_OPEN_ANY_RE 와 같은 규칙: 정보 문자열에 공백·`=`·`,` 가 있어도 펜스다.
+_MD_FENCE_OPEN_RE = re.compile(r"^ {0,3}(`{3,})[ \t]*([^`]*)$")
 _MD_FENCE_CLOSE_RE = re.compile(r"^ {0,3}(`{3,})[ \t]*$")
 _LINE_BREAKS = "\n\r\x0b\x0c\x1c\x1d\x1e\x85\u2028\u2029"
 
