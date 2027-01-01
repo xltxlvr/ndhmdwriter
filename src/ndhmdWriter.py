@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.21.20"
+__version__ = "0.21.21"
 
 from contextlib import contextmanager
 
@@ -3848,6 +3848,10 @@ class Workspace:
         setup_names: set = set()
         found: dict = {}                      # 파일 → [원고...]
         for doc in sources:
+            for target in self._table_loop_targets(doc):
+                owners = found.setdefault(target, [])
+                if doc not in owners:
+                    owners.append(doc)
             for tool in self._external_tools(doc, extra_configs, setup_names):
                 for target in self._external_tool_files(tool):
                     owners = found.setdefault(target, [])
@@ -3933,6 +3937,30 @@ class Workspace:
             add(self._cached_text(self.root / str(name))[0])
         return tools
 
+    def _table_loop_targets(self, doc: Path) -> list:
+        """원고 하나의 `:::{for}` 가 읽는, 작업공간 안의 표 파일. 수정 시각이 같으면 다시 읽지 않는다."""
+        try:
+            stat = doc.stat()
+        except OSError:
+            return []
+        cache = self.__dict__.setdefault("_table_cache", {})
+        key = (str(doc), stat.st_mtime_ns, stat.st_size)
+        if key not in cache:
+            try:
+                cache[key] = table_loop_files(read_manuscript(doc))
+            except (OSError, UnicodeDecodeError):
+                cache[key] = []
+        out = []
+        for name in cache[key]:
+            try:
+                path = (self.root / name).resolve()
+                path.relative_to(self.root)
+                if path.is_file():
+                    out.append(path)
+            except (OSError, ValueError):
+                continue
+        return out
+
     def _external_tool_files(self, tool: dict):
         """도구 정의 하나가 가리키는, 서랍에 보일 만한 파일."""
         names = []
@@ -3952,16 +3980,18 @@ class Workspace:
             try:
                 path = (self.root / str(name)).resolve()
                 rel = path.relative_to(self.root)
-                if not path.is_file() or path.stat().st_size > 2_000_000:
+                table = path.suffix.lower() in TABLE_SUFFIXES
+                if not path.is_file() or (not table and path.stat().st_size > 2_000_000):
                     continue
                 top = len(rel.parts) == 1
                 if top and path.suffix.lower() in (*self.SUFFIXES, *listed):
                     continue
                 if "_external" in rel.parts:
                     continue
-                with open(path, "rb") as f:
-                    if b"\0" in f.read(4096):
-                        continue
+                if not table:
+                    with open(path, "rb") as f:
+                        if b"\0" in f.read(4096):
+                            continue
             except (OSError, ValueError):
                 continue
             yield path
@@ -4857,6 +4887,25 @@ def typst_lib_is_auto(path: Path) -> bool:
         return False
     m = _TYPST_LIB_STAMP_RE.search(data)
     return bool(m) and hashlib.sha256(data[:m.start()].encode("utf-8")).hexdigest() == m.group(1)
+
+
+#: ndhmd4tex 의 `:::{for}` 가 읽는 표 파일. 글 파일은 편집창에서 고치고, 엑셀 파일은 훑어보기만 한다.
+TABLE_TEXT_SUFFIXES = (".csv", ".tsv")
+TABLE_BOOK_SUFFIXES = (".xlsx", ".xlsm")
+TABLE_SUFFIXES = (*TABLE_TEXT_SUFFIXES, *TABLE_BOOK_SUFFIXES)
+#: `:::{for r in 명단.xlsx!시트 where …}` 의 파일 이름
+TABLE_LOOP_RE = re.compile(r"^[ \t]*:::+[ \t]*\{[ \t]*for[ \t]+\S+[ \t]+in[ \t]+"
+                           r"([^{}\n]+?\.(?:csv|tsv|xlsx|xlsm))(?=[!\s}])", re.I | re.M)
+
+
+def table_loop_files(text: str) -> list:
+    """원고 글의 `:::{for}` 가 읽는 표 파일 이름. 코드 펜스와 주석 안의 것은 뺀다."""
+    if ":::" not in text:
+        return []
+    lines = mask_md_comments(text, True).split("\n")
+    fenced = tg_fenced_lines(lines)
+    return [m.group(1).strip() for i, line in enumerate(lines)
+            if i not in fenced and (m := TABLE_LOOP_RE.match(line))]
 
 
 @dataclass
@@ -10582,6 +10631,7 @@ def plan_workspace_zip(ws: "Workspace", include_notes: bool = False, include_ass
     root = ws.root
     files, skipped = [], []
     ms_cache = {}
+    used = set(ws.external_files())         # 원고가 읽는 표 파일·external 도구의 파일
 
     def manuscript_stems(d: Path) -> set:
         if d not in ms_cache:
@@ -10620,7 +10670,7 @@ def plan_workspace_zip(ws: "Workspace", include_notes: bool = False, include_ass
             for tail in ("-thebib", "-typst"):
                 if stem.endswith(tail) and stem[:-len(tail)] in stems:
                     return "원고에서 만든 결과"
-        if top and suffix not in (*Workspace.SUFFIXES, *Workspace.AUX_SUFFIXES, ".sty", ".cls",
+        if top and path.resolve() not in used and suffix not in (*Workspace.SUFFIXES, *Workspace.AUX_SUFFIXES, ".sty", ".cls",
                                   ".tex", ".typ", *ZIP_FIGURE_SUFFIXES):
             return "알 수 없는 종류(최상위)"
         return None
@@ -10834,12 +10884,15 @@ class FilePeekDialog(QDialog):
             self._show_image(box)
         elif suffix == ".pdf":
             self._show_pdf(box)
+        elif suffix in TABLE_BOOK_SUFFIXES:
+            self._show_workbook(box)
         elif self._looks_like_text():
             self._show_text(box)
         else:
             self._show_unsupported(box)
 
-        open_btn = QPushButton("시스템 프로그램으로 열기")
+        open_btn = QPushButton("엑셀로 열기(기본 프로그램)" if suffix in TABLE_BOOK_SUFFIXES
+                               else "시스템 프로그램으로 열기")
         open_btn.clicked.connect(
             lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.path))))
         close_btn = QPushButton("닫기")
@@ -10849,6 +10902,49 @@ class FilePeekDialog(QDialog):
         btn_row.addWidget(open_btn)
         btn_row.addWidget(close_btn)
         box.addLayout(btn_row)
+
+    #: 훑어보기에 올리는 시트 하나의 크기 한도
+    SHEET_ROWS, SHEET_COLS = 200, 40
+
+    def _show_workbook(self, box):
+        """xlsx·xlsm 을 시트별 읽기 전용 표로. 고치는 것은 엑셀의 몫이다(Writer 는 쓰지 않는다)."""
+        try:
+            import openpyxl
+        except ImportError:
+            self._show_unsupported(box, "엑셀 파일을 미리보려면 openpyxl 이 필요합니다.")
+            return
+        tabs = QTabWidget()
+        cut = False
+        try:
+            wb = openpyxl.load_workbook(self.path, read_only=True, data_only=True)
+            try:
+                for ws in wb.worksheets:
+                    rows = []
+                    for row in ws.iter_rows(values_only=True):
+                        if len(rows) >= self.SHEET_ROWS:
+                            cut = True
+                            break
+                        cut = cut or any(v is not None for v in row[self.SHEET_COLS:])
+                        rows.append(["" if v is None else
+                                     v.strftime("%Y-%m-%d") if hasattr(v, "strftime") and not getattr(v, "hour", 0)
+                                     and not getattr(v, "minute", 0) and hasattr(v, "year") else str(v)
+                                     for v in row[:self.SHEET_COLS]])
+                    table = QTableWidget(len(rows), max((len(r) for r in rows), default=0))
+                    table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+                    for i, r in enumerate(rows):
+                        for j, v in enumerate(r):
+                            table.setItem(i, j, QTableWidgetItem(v))
+                    tabs.addTab(table, ws.title)
+            finally:
+                wb.close()
+        except Exception as e:                  # 암호·손상·잠김 — 무엇이든 안내로 물러난다
+            self._show_unsupported(box, f"읽지 못했습니다: {e}")
+            return
+        box.addWidget(tabs, 1)
+        if cut:
+            note = QLabel(f"(시트마다 처음 {self.SHEET_ROWS}행 {self.SHEET_COLS}열까지만 보여 줍니다)")
+            note.setStyleSheet("color: palette(mid); font-size: 11px;")
+            box.addWidget(note)
 
     def _looks_like_text(self) -> bool:
         """확장자로 바로 알 수 없으면, 앞부분을 utf-8 로 읽어 본다 —
@@ -23501,6 +23597,9 @@ class MainWindow(QMainWindow):
                 return
 
         path = path.resolve()
+        if path.suffix.lower() in TABLE_BOOK_SUFFIXES:
+            self.peek_file(path)        # 이진 파일: 편집창에 올리지 않고 표로 보여 준다
+            return
         if self._path is not None and self._path == path:
             if line is not None:
                 self.editor.goto_file_line(line)
@@ -23605,8 +23704,9 @@ class MainWindow(QMainWindow):
                 failed.append(p.name)
                 continue
             try:
-                p.write_text(doc.toPlainText(), encoding="utf-8")
-                self._src_enc[p.resolve()] = "utf-8"
+                enc = self._disk_encoding(p)
+                p.write_text(doc.toPlainText(), encoding=enc)
+                self._src_enc[p.resolve()] = enc
                 self._dirty_docs.pop(p, None)
             except OSError:
                 failed.append(p.name)
@@ -23813,7 +23913,13 @@ class MainWindow(QMainWindow):
                 it.setData(0, Qt.UserRole, str(p))
                 if p in externals:
                     names = ", ".join(o.name for o in externals[p]) or "setup 파일"
-                    it.setToolTip(0, f"external 도구가 쓰는 파일 — {names}")
+                    suffix = p.suffix.lower()
+                    if suffix in TABLE_BOOK_SUFFIXES:
+                        it.setToolTip(0, f"원고가 읽는 표 파일(클릭: 훑어보기) — {names}")
+                    elif suffix in TABLE_TEXT_SUFFIXES:
+                        it.setToolTip(0, f"원고가 읽는 표 파일 — {names}")
+                    else:
+                        it.setToolTip(0, f"external 도구가 쓰는 파일 — {names}")
                 it.setFlags(Qt.ItemIsEnabled | Qt.ItemIsSelectable)
                 if current and p == current:
                     tree.setCurrentItem(it)
@@ -24004,6 +24110,9 @@ class MainWindow(QMainWindow):
         return False
 
     def open_from_drawer(self, path: Path):
+        if path.suffix.lower() in TABLE_BOOK_SUFFIXES:
+            self.peek_file(path)
+            return
         if self._path == path:
             return
         self._close_doc_tools()
@@ -28371,6 +28480,8 @@ class MainWindow(QMainWindow):
 
     def _announce_source_encoding(self, path: Path, enc: str):
         """UTF-8 이 아닌 파일을 열었음을 알린다(저장하면 UTF-8 이 된다)."""
+        if enc == "utf-8-sig" and path.suffix.lower() in TABLE_TEXT_SUFFIXES:
+            return                      # CSV 의 BOM 은 남긴다
         if enc == "utf-8-sig":
             msg = f"{path.name}: UTF-8 BOM 을 떼고 열었습니다 — 저장하면 BOM 없이 저장됩니다"
         elif enc in NON_UTF8_ENCODINGS:
@@ -28408,18 +28519,27 @@ class MainWindow(QMainWindow):
             return True
         return clicked is b_go
 
+    def _disk_encoding(self, path: Path) -> str:
+        """저장 인코딩. 보통은 BOM 없는 UTF-8. BOM 이 있었거나 CP949 였던 CSV·TSV 만 BOM 을 붙인다 —
+        BOM 이 없으면 한국어 Windows 의 엑셀이 한글을 깨뜨려 읽는다(ndhmd4tex 은 둘 다 읽는다)."""
+        if (path.suffix.lower() in TABLE_TEXT_SUFFIXES
+                and self._src_enc.get(path.resolve()) in ("utf-8-sig", "cp949")):
+            return "utf-8-sig"
+        return "utf-8"
+
     def _write(self, path: Path) -> bool:
         if not self._confirm_encoding_change(path):
             return False
         try:
-            path.write_text(self.editor.toPlainText(), encoding="utf-8")
+            enc = self._disk_encoding(path)
+            path.write_text(self.editor.toPlainText(), encoding=enc)
         except OSError as e:
             QMessageBox.warning(self, "저장 실패", str(e))
             return False
         if self._path is not None:
             self._dirty_docs.pop(self._path, None)
         self._path = path.resolve()
-        self._src_enc[self._path] = "utf-8"
+        self._src_enc[self._path] = enc
         self._dirty = False
         self._baseline_text = self.editor.toPlainText()
         self._dirty_docs.pop(self._path, None)
@@ -32377,6 +32497,11 @@ _EN = {
     'CJK 낫표(『』 「」)': 'CJK corner brackets (『』 「」)',
     '프랑스식 기메(«» ‹›)': 'French guillemets («» ‹›)',
     '작업공간 전환': 'Switch workspace',
+    '원고가 읽는 표 파일(클릭: 훑어보기) — {}': 'Table file read by the manuscript (click to preview) — {0}',
+    '원고가 읽는 표 파일 — {}': 'Table file read by the manuscript — {0}',
+    '엑셀로 열기(기본 프로그램)': 'Open in Excel (default app)',
+    '엑셀 파일을 미리보려면 openpyxl 이 필요합니다.': 'openpyxl is required to preview Excel files.',
+    '(시트마다 처음 {}행 {}열까지만 보여 줍니다)': '(Only the first {0} rows and {1} columns of each sheet are shown)',
     '다음 파일을 지웁니다. 되돌릴 수 없습니다.': 'These files will be deleted. This cannot be undone.',
     '  (자동 생성물 없음)': '  (no generated files)',
     'ndhmd.typ 도 지운다 — 직접 고쳤거나 표식이 없는 파일입니다. 고친 내용이 사라지고 다음 변환 때 새 판이 들어갑니다': 'Also delete ndhmd.typ — it was edited or has no marker. Your changes are lost and the current version is placed at the next conversion',

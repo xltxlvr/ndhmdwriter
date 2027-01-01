@@ -29,3 +29,6 @@ fontTools
 
 # typst
 typst
+
+# xlsx를 다루기 위해 필요
+openpyxl

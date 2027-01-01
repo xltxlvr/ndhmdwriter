@@ -1,6 +1,6 @@
 ---
 title: ndhmdWriter 사용자 설명서 (참조편) — 초고
-author: ndhmdWriter 0.21.20 기준
+author: ndhmdWriter 0.21.21 기준
 toplevel: chapter
 setup: [articlelike.nmd,defaultnoto.nmd]
 classoption+: chapter
@@ -67,7 +67,7 @@ compileoption: --lualatex --missingchar
 
 {작업공간} ::  원고를 모아 두는 폴더 하나. 앱은 한 번에 작업공간 하나만 연다.
 {원고} ::  작업공간 최상위에 있는 `.txt` `.md` `.nmd` `.mmd` 파일.
-{부속 파일} ::  `.yaml` `.yml` `.bib` 파일과, mapping의 `external:`에 적힌 도우미 파일(`.py` 등). 원고는 아니지만 서랍에 나타나고 열어서 고칠 수 있다.
+{부속 파일} ::  `.yaml` `.yml` `.bib` 파일과, mapping의 `external:`에 적힌 도우미 파일(`.py` 등), `:::{for}`가 읽는 표 파일(`.csv` `.tsv` `.xlsx` `.xlsm`). 원고는 아니지만 서랍에 나타나고 열어서 고칠 수 있다.
 {책, 장, 하위} ::  `{{파일이름}}` 줄로 맺어진 포함 관계. 아무에게도 포함되지 않은 원고가 **책**(최상위), 책이 포함한 것이 **장**, 장이 포함한 것이 **하위**이다.
 {서랍} ::  작업공간의 파일 목록을 보여 주는 왼쪽 패널.
 {날개} ::  화면 오른쪽의 **라벨 날개**와 **TOC** 두 패널의 통칭.
@@ -196,6 +196,11 @@ compileoption: --lualatex --missingchar
 
 - 원고·부속 파일은 **작업공간 최상위만** 훑는다. 하위 폴더 안의 파일은 원고 목록·검색·책 구조에서 제외된다. 이름이 `.`으로 시작하는 파일도 제외된다.
 - 부속 파일은 편집창에서 열어 고칠 수 있고, 원고 문법이 아니므로 **따로 색을 칠한다**(0.5beta26). `.yaml`·`.yml`은 `#` 주석(줄머리이거나 앞이 공백인 `#`~줄 끝, 따옴표 안은 제외)만 주석색으로 칠하고 제목처럼 보이지 않는다. `.bib`는 항목 머리 `@article{citekey,`에서 `@article`을 표지색, **citekey를 굵게** 칠하고 나머지는 칠하지 않는다. 그 밖의 문법 색은 없다.
+- **표 파일**(0.21.21). 원고의 `:::{for r in 명단.csv}`나 external 도구의 `deps:`가 읽는 표 파일은 부속 파일에 나타난다. 원고가 읽지 않는 표 파일은 나타나지 않으며, 서랍은 원고를 저장한 뒤에 갱신된다.
+
+    - `.csv` `.tsv`: 편집창에서 글로 고친다. BOM이 있었거나 CP949였던 파일은 저장할 때 **BOM 있는 UTF-8**로 쓴다(BOM이 없으면 엑셀이 한글을 깨뜨려 읽는다).
+    - `.xlsx` `.xlsm`: 누르면 시트별 **읽기 전용 표**가 뜬다(시트마다 처음 200행 40열). 고치려면 `엑셀로 열기(기본 프로그램)`를 누른다. Writer는 엑셀 파일을 쓰지 않는다.
+
 - 다음 이름의 폴더는 늘 건너뛴다: `.git` `.svn` `__pycache__` `_build` `.ndhmd` `_images` `_assets` `_export`. 각각 의미가 있다.
   - `.ndhmd` — 앱의 사이드카 저장소(태그·메모).
   - `_images` — ndhmd4tex와 앱이 원격 그림을 받아 두는 캐시.
@@ -341,7 +346,7 @@ compileoption: --lualatex --missingchar
   구역 & 내용 & 기본 & 클릭 \\
 \midrule
   \texttt{컴파일 참고 (N)} & 최상위의 컴파일 참고 파일(\texttt{ksruncltex\_\allowbreak{}missingchar.\allowbreak{}txt}), 모든 \texttt{.sty}·\texttt{.cls}, 컴파일되지 않은 \texttt{.tex}, Typst 꾸밈·스타일 \texttt{.typ}(\ref{sec:compile-notes}절). 컴파일 참고 파일이 있으면 머리글에 \texttt{⚠}·경고색 & 펼침 & \textbf{내용을 훑어본다}(별도 창) \\
-  \texttt{부속 파일 (N)} & 최상위의 \texttt{.\allowbreak{}yaml} \texttt{.\allowbreak{}yml} \texttt{.\allowbreak{}bib}, external 도구의 도우미 파일(\ref{sec:external}절). 거르기가 적용됨 & 펼침 & 편집창에서 연다 \\
+  \texttt{부속 파일 (N)} & 최상위의 \texttt{.\allowbreak{}yaml} \texttt{.\allowbreak{}yml} \texttt{.\allowbreak{}bib}, external 도구의 도우미 파일(\ref{sec:external}절), 원고가 읽는 표 파일. 거르기가 적용됨 & 펼침 & 편집창에서 연다 \\
   \texttt{자료 창고 (N)} & \texttt{\_assets/\allowbreak{}} 안의 모든 파일(재귀) & 펼침 & 아무 일 없음 — 우클릭으로만 \\
   \texttt{폴더이름/\allowbreak{} (N)} & 하위 폴더 하나당 한 구역(재귀, 확장자 불문) & 접힘 & 아무 일 없음 — 우클릭으로만 \\
 \bottomrule
@@ -1714,7 +1719,7 @@ ndhmd4tex 0.22부터 원고에 ` ```external tool=도구이름, caption=…, lab
 **[파일 ▶ 내보내기 ▶ 작업공간을 zip으로 묶기…]**(0.17.0)는 작업공간 **전체**에서 **원고 자체**만 골라 zip 하나로 묶는다. 공동 저자에게 보내거나 백업하거나 다른 컴퓨터로 옮길 때 쓴다. 시작 전에 저장하지 않은 원고를 확인하고, 창에서 들어갈 것과 빠질 것을 먼저 보여 준 뒤 `저장 위치 고르기…`로 넘어간다. 저장 위치는 **항상 묻는다**(기본은 작업공간의 부모 폴더 — 작업공간 안에 남기고 싶으면 직접 고른다). zip 안은 작업공간 폴더 이름 아래에 담기므로 풀 때 파일이 흩어지지 않는다.
 
 - **들어가는 것**: 원고, 부속 파일(`.yaml` `.yml` `.bib`), `.sty` `.cls`, 같은 이름의 원고가 없는 `.tex`, 변환 결과가 아닌 `.typ`(사람이 고치는 `…-typst_style.typ` 포함), 최상위의 그림류(`.png` `.jpg` `.svg` `.pdf` 등), **하위 폴더 안의 파일 전부**(숨김·산출물 제외).
-- **빠지는 것**: 점으로 시작하는 파일·폴더, 컴파일 부산물(`.aux` `.log` `.bbl` `.synctex.gz` `.nmdsync` 등), 원고와 같은 이름의 `.tex` `.pdf` `.html`과 `-thebib.tex` `-typst.*`(변환 결과 — **완성 PDF도 빠진다**), 변환기가 놓은 그대로인 `ndhmd.typ`(고쳤거나 표식이 없는 것은 넣는다), `_build` `_images` `_external` `_export`, 알 수 없는 종류의 최상위 파일(예: `.docx`), 기존 zip 파일.
+- **빠지는 것**: 점으로 시작하는 파일·폴더, 컴파일 부산물(`.aux` `.log` `.bbl` `.synctex.gz` `.nmdsync` 등), 원고와 같은 이름의 `.tex` `.pdf` `.html`과 `-thebib.tex` `-typst.*`(변환 결과 — **완성 PDF도 빠진다**), 변환기가 놓은 그대로인 `ndhmd.typ`(고쳤거나 표식이 없는 것은 넣는다), `_build` `_images` `_external` `_export`, 알 수 없는 종류의 최상위 파일(예: `.docx`), 기존 zip 파일. 원고가 읽는 표 파일과 external 도구의 파일은 최상위에 있어도 넣는다.
 - **선택**(기본 꺼짐): `.ndhmd`(Writer의 메모·태그·시놉시스·약어 슬롯이 사는 곳 — 점 폴더라 기본으로 빠진다. 백업이나 이사에는 켠다), `_assets`(자료 창고).
 - **작업공간 밖을 가리키는 참조**(`../figs/`, 절대 경로 등 — 그림, `graphicspath:`, `setup:`)는 담을 수 없으므로 **경고만** 한다. 원고를 고치지는 않는다.
 - 파일 이름은 **NFC**로 통일해 담는다(macOS의 한글 이름이 Windows에서 자모로 갈라져 보이지 않게). 같은 이름의 `.tex` 옆 `.pdf`는 조각 그림일 수 있어 포함한다.
