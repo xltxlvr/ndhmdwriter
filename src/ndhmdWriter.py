@@ -24,7 +24,7 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.21.19"
+__version__ = "0.21.20"
 
 from contextlib import contextmanager
 
@@ -4842,6 +4842,21 @@ def mask_md_comments(text: str, fences: bool = False) -> str:
         pos = b
     out.append(text[pos:])
     return "".join(out)
+
+
+#: ndhmd2typst 0.1.28 이 자기가 놓은 ndhmd.typ 사본 끝에 붙이는 표식(_STAMP_RE 와 같게).
+_TYPST_LIB_STAMP_RE = re.compile(r"^// @ndhmd2typst-managed sha256=([0-9a-f]{64})[ \t]*\r?\n?\Z", re.M)
+
+
+def typst_lib_is_auto(path: Path) -> bool:
+    """ndhmd.typ 이 변환기가 놓은 그대로인가(ndhmd2typst 의 _lib_state 가 'auto' 인 것).
+    고친 파일, 표식이 없는 파일(직접 꺼냈거나 0.1.27 이전의 사본), 읽을 수 없는 파일은 아니다."""
+    try:
+        data = Path(path).read_bytes().decode("utf-8", "replace")
+    except OSError:
+        return False
+    m = _TYPST_LIB_STAMP_RE.search(data)
+    return bool(m) and hashlib.sha256(data[:m.start()].encode("utf-8")).hexdigest() == m.group(1)
 
 
 @dataclass
@@ -10594,8 +10609,8 @@ def plan_workspace_zip(ws: "Workspace", include_notes: bool = False, include_ass
             return "컴파일 부산물"
         if name in Workspace.COMPILE_NOTE_NAMES:
             return "컴파일 참고(산출물)"
-        if name == "ndhmd.typ":
-            return "Typst 기본 함수(변환할 때마다 새로 씀)"
+        if name == "ndhmd.typ" and typst_lib_is_auto(path):
+            return "Typst 기본 함수(변환기가 놓은 사본)"
         suffix = path.suffix.lower()
         stems = manuscript_stems(path.parent)
         if suffix in (".tex", ".pdf", ".html", ".htm", ".typ"):
@@ -23758,9 +23773,12 @@ class MainWindow(QMainWindow):
                 it.setData(0, Qt.UserRole + 1, "note")
                 if p.name in Workspace.COMPILE_NOTE_NAMES:
                     tip = "컴파일 참고 파일 — 클릭하면 내용을 훑어봅니다"
+                elif p.name == "ndhmd.typ" and typst_lib_is_auto(p):
+                    tip = ("ndhmd2typst 가 놓은 기본 함수 정의 — 새 판이 나오면 바뀝니다. "
+                           "꾸밈은 …-typst_style.typ 에서 고치세요. 클릭하면 내용을 훑어봅니다")
                 elif p.name == "ndhmd.typ":
-                    tip = ("ndhmd2typst 가 변환할 때마다 새로 쓰는 기본 함수 정의 — 고치지 마세요"
-                           "(꾸밈은 …-typst_style.typ). 클릭하면 내용을 훑어봅니다")
+                    tip = ("직접 고쳤거나 표식이 없는 ndhmd.typ — ndhmd2typst 0.1.28 부터는 덮어쓰지 않고 이 파일을 씁니다. "
+                           "예전 판이 놓은 사본이면 지워야 새 판이 들어갑니다")
                 elif p.suffix.lower() == ".typ":
                     tip = ("Typst 꾸밈·스타일 파일 — 클릭하면 내용을 훑어보고, "
                            "우클릭으로 시스템 편집기로 열 수 있습니다")
@@ -27317,45 +27335,62 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Typst PDF 열기", f"{pdf.name} 을(를) 열지 못했습니다.")
 
     def typst_products(self, target: Path):
-        """(자동 생성물 목록, 꾸밈 파일 또는 None) — 지금 있는 것만. 꾸밈 파일 `-typst_style.typ` 은 처음
-        한 번만 만들고 사람이 고치므로 따로 다룬다."""
+        """(자동 생성물 목록, 꾸밈 파일 또는 None, 사용자 ndhmd.typ 또는 None) — 지금 있는 것만.
+        꾸밈 파일 `-typst_style.typ` 은 처음 한 번만 만들고 사람이 고치며, 고쳤거나 표식이 없는
+        `ndhmd.typ` 은 변환기가 덮어쓰지 않으므로 둘 다 따로 다룬다."""
         stem = target.stem
-        auto = [target.with_name("ndhmd.typ"), target.with_name(stem + "-typst.typ"),
-                target.with_name(stem + "-typst.pdf")]
+        auto = [target.with_name(stem + "-typst.typ"), target.with_name(stem + "-typst.pdf")]
+        lib = target.with_name("ndhmd.typ")
+        own_lib = None
+        if lib.exists():
+            if typst_lib_is_auto(lib):
+                auto.insert(0, lib)
+            else:
+                own_lib = lib
         style = target.with_name(stem + "-typst_style.typ")
-        return [f for f in auto if f.exists()], (style if style.exists() else None)
+        return [f for f in auto if f.exists()], (style if style.exists() else None), own_lib
 
     def clean_typst(self):
-        """Typst 변환이 만든 파일을 지운다(시험할 때 깨끗하게 다시 변환하려고). 꾸밈 파일은 고른 때만."""
+        """Typst 변환이 만든 파일을 지운다(시험할 때 깨끗하게 다시 변환하려고). 꾸밈 파일과
+        사용자의 ndhmd.typ 은 고른 때만."""
         if self._path is None:
             QMessageBox.information(self, "Typst 산출물 지우기", "먼저 원고를 열어 주세요.")
             return
         if self._typst_proc is not None:
             return
         target = self._doc_root()
-        auto, style = self.typst_products(target)
-        if not auto and style is None:
+        auto, style, lib = self.typst_products(target)
+        if not auto and style is None and lib is None:
             QMessageBox.information(self, "Typst 산출물 지우기", "지울 Typst 산출물이 없습니다.")
             return
-        box = QMessageBox(self)
-        box.setIcon(QMessageBox.Question)
+        box = QDialog(self)
         box.setWindowTitle("Typst 산출물 지우기")
+        lay = QVBoxLayout(box)
         names = "\n".join("  " + f.name for f in auto) or "  (자동 생성물 없음)"
-        box.setText("다음 파일을 지웁니다. 되돌릴 수 없습니다.\n\n" + names)
-        cb = QCheckBox(f"꾸밈 파일 {style.name} 도 지운다 — 손으로 고친 꾸밈이 사라지고 다음 변환 때 새로 만든다"
-                       if style else "")
-        cb.setVisible(style is not None)
+        lay.addWidget(QLabel("다음 파일을 지웁니다. 되돌릴 수 없습니다."))
+        lay.addWidget(QLabel(names))
+        extras = []
         if style is not None:
-            box.setCheckBox(cb)
-        clean = box.addButton("지우기", QMessageBox.AcceptRole)
-        redo = box.addButton("지우고 다시 변환(PDF)", QMessageBox.AcceptRole)
-        cancel = box.addButton(QMessageBox.Cancel)
-        box.setDefaultButton(cancel)
+            cb = QCheckBox(f"꾸밈 파일 {style.name} 도 지운다 — 손으로 고친 꾸밈이 사라지고 다음 변환 때 새로 만든다")
+            extras.append((cb, style))
+        if lib is not None:
+            cb = QCheckBox("ndhmd.typ 도 지운다 — 직접 고쳤거나 표식이 없는 파일입니다. "
+                           "고친 내용이 사라지고 다음 변환 때 새 판이 들어갑니다")
+            extras.append((cb, lib))
+        for cb, _f in extras:
+            lay.addWidget(cb)
+        buttons = QDialogButtonBox()
+        clean = buttons.addButton("지우기", QDialogButtonBox.AcceptRole)
+        redo = buttons.addButton("지우고 다시 변환(PDF)", QDialogButtonBox.AcceptRole)
+        cancel = buttons.addButton(QDialogButtonBox.Cancel)
+        cancel.setDefault(True)
+        lay.addWidget(buttons)
+        picked = []
+        buttons.clicked.connect(lambda btn: (picked.append(btn), box.accept()))
         box.exec()
-        picked = box.clickedButton()
-        if picked not in (clean, redo):
+        if not picked or picked[0] not in (clean, redo):
             return
-        victims = list(auto) + ([style] if style is not None and cb.isChecked() else [])
+        victims = list(auto) + [f for cb, f in extras if cb.isChecked()]
         failed = []
         for f in victims:
             try:
@@ -27367,7 +27402,7 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Typst 산출물 {done}개를 지웠습니다.", 5000)
         if failed:
             QMessageBox.warning(self, "Typst 산출물 지우기", "지우지 못한 파일이 있습니다:\n" + "\n".join(failed))
-        if picked is redo:
+        if picked[0] is redo:
             self.run_typst(True)
 
     def _typst_failed(self, proc):
@@ -31227,7 +31262,7 @@ _EN = {
     'zip 파일': 'zip file',
     '컴파일 부산물': 'compile by-product',
     '컴파일 참고(산출물)': 'compile note (product)',
-    'Typst 기본 함수(변환할 때마다 새로 씀)': 'Typst base functions (rewritten on every conversion)',
+    'Typst 기본 함수(변환기가 놓은 사본)': 'Typst base functions (copy placed by the converter)',
     '원고에서 만든 결과': 'made from a manuscript',
     '알 수 없는 종류(최상위)': 'unknown kind (top level)',
     '숨김 폴더': 'hidden folder',
@@ -31276,7 +31311,6 @@ _EN = {
     '지우고 다시 변환(PDF)': 'Delete and convert again (PDF)',
     'Typst 산출물 {}개를 지웠습니다.': 'Deleted {0} Typst products.',
     '지우지 못한 파일이 있습니다:\n{}': 'Some files could not be deleted:\n{0}',
-    'ndhmd2typst 가 변환할 때마다 새로 쓰는 기본 함수 정의 — 고치지 마세요(꾸밈은 …-typst_style.typ). 클릭하면 내용을 훑어봅니다': 'Base function definitions that ndhmd2typst rewrites at every conversion — do not edit (styling goes in …-typst_style.typ). Click to preview',
     '책을 Typst 파일로 변환': 'Convert book to Typst file',
     '책을 Typst 거쳐 PDF로 변환': 'Convert book to PDF via Typst',
     'Typst 변환': 'Typst conversion',
@@ -32343,6 +32377,11 @@ _EN = {
     'CJK 낫표(『』 「」)': 'CJK corner brackets (『』 「」)',
     '프랑스식 기메(«» ‹›)': 'French guillemets («» ‹›)',
     '작업공간 전환': 'Switch workspace',
+    '다음 파일을 지웁니다. 되돌릴 수 없습니다.': 'These files will be deleted. This cannot be undone.',
+    '  (자동 생성물 없음)': '  (no generated files)',
+    'ndhmd.typ 도 지운다 — 직접 고쳤거나 표식이 없는 파일입니다. 고친 내용이 사라지고 다음 변환 때 새 판이 들어갑니다': 'Also delete ndhmd.typ — it was edited or has no marker. Your changes are lost and the current version is placed at the next conversion',
+    'ndhmd2typst 가 놓은 기본 함수 정의 — 새 판이 나오면 바뀝니다. 꾸밈은 …-typst_style.typ 에서 고치세요. 클릭하면 내용을 훑어봅니다': 'Base function definitions placed by ndhmd2typst — replaced when a newer version arrives. Put styling in …-typst_style.typ. Click to preview',
+    '직접 고쳤거나 표식이 없는 ndhmd.typ — ndhmd2typst 0.1.28 부터는 덮어쓰지 않고 이 파일을 씁니다. 예전 판이 놓은 사본이면 지워야 새 판이 들어갑니다': 'ndhmd.typ that was edited or has no marker — from ndhmd2typst 0.1.28 it is used as is and not overwritten. If an older version placed it, delete it to get the current one',
     '문단 태그(&G)': 'Paragraph Ta&gs',
     '이 문단에 태그 달기…': 'Tag This Paragraph…',
     '이 문단에 태그 달기': 'Tag This Paragraph',
@@ -33094,6 +33133,7 @@ def install_i18n(lang: str):
     for n in ("setText", "setInformativeText", "setDetailedText"):
         W(QMessageBox, n)
     W(QMessageBox, "addButton", "first")
+    W(QDialogButtonBox, "addButton", "first")
     W(QInputDialog, "getText", "idx", (1, 2))
     W(QInputDialog, "getMultiLineText", "idx", (1, 2))
     W(QInputDialog, "getInt", "idx", (1, 2))
