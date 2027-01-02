@@ -1,6 +1,6 @@
 ---
 title: ndhmdWriter 사용자 설명서 (참조편) — 초고
-author: ndhmdWriter 0.21.21 기준
+author: ndhmdWriter 0.21.23 기준
 toplevel: chapter
 setup: [articlelike.nmd,defaultnoto.nmd]
 classoption+: chapter
@@ -21,7 +21,6 @@ preamble+: |
   \setmonohangulfont{Noto Sans Mono CJK KR}
   \usepackage[a4]{fapapersize}
   \usepackage{extkswdash}
-  \usepackage{ninecolors}
   \AtBeginDocument{\chapterstyle{obmadsen}}
   \DeclareTblrTemplate{caption-tag}{default}{}
   \DeclareTblrTemplate{caption-sep}{default}{}
@@ -1339,7 +1338,7 @@ ndhmd4tex 0.22부터 원고에 ` ```external tool=도구이름, caption=…, lab
   - **종류 더하기·바꾸기**: 환경설정 `컴파일·도구` 탭의 `조각 그림 종류`에 JSON 목록을 적는다. 같은 `id`(`plain` `asy` `gnuplot` `lilypond` `musixtex` `pmx` `mtx` `mpost`)는 적은 키만 덮어쓰고(예: `[{"id": "asy", "engines": ["pdflatex"]}]`), 새 `id`는 `ext`(점 포함)와 `steps`(명령 목록의 목록)가 있어야 한다. 키: `label`, `ext`, `comment`(주석 기호), `engines`, `steps`, `outputs`(결과 PDF 이름 패턴), `crop`(`ink`|`none`), `template`, `timeout`(초), `inject`. 명령에는 `{src}` `{stem}` `{engine}`, `{inc:-I}`(검색 폴더마다 `-I 폴더`로 펼침), `{glob:패턴}`(작업 폴더에서 찾은 파일들로 펼침)을 쓴다. 새로 여는 조각 그림 창부터 적용된다. 예(내장 MetaPost 정의): `{"id": "mpost", "ext": ".mp", "steps": [["mpost", "-interaction=nonstopmode", "{src}"], ["mptopdf", "{glob:{stem}.[0-9]*}"]], "outputs": ["{stem}-*.pdf"], "crop": "none"}`.
   - **내장 명령은 이렇게 돈다**: plain TeX `<엔진> -interaction=nonstopmode -halt-on-error -no-shell-escape`, Asymptote `asy -f pdf -noV -tex <엔진>`, LilyPond `lilypond --pdf -I …`, musixtex·PMX·M-Tx `musixtex -F "pdftex --interaction=nonstopmode" -p 소스`(0.8.1, 사용자 확인값), MetaPost `mpost` 다음 `mptopdf`. **실제 도구로 확인한 것은 plain TeX뿐이다**(musixtex 명령은 사용자가 알려 준 형태이고, 나머지는 명령 구성과 흐름만 시험했다). 명령 옵션이 설치된 버전과 안 맞으면 위 JSON으로 고친다.
 - **HTML용 PNG**(0.6.1): `HTML용 PNG도 만들기`(기본 켜짐, 마지막 선택을 기억)를 두면 저장·재생성할 때 PDF 옆에 **같은 이름의 PNG**(`이름.png`, 쪽이 여럿이면 `이름-1.png` …)를 함께 둔다. 브라우저는 PDF를 못 보이지만 ndhmd2html은 PDF 그림 옆에 같은 이름의 PNG·SVG가 있으면 그것을 쓰므로([#sec:html]절), **원고의 `![설명](이름.pdf)` 줄은 그대로** PDF에서는 PDF, HTML에서는 PNG가 나온다. 그래서 HTML이 못 옮기는 `tabular`·`tblr` 같은 표는 조각 그림(`standalone`)으로 만들어 쓰면 된다. PNG는 QtPdf로 흰 바탕에 그리며 외부 도구가 필요 없다(QtPdf가 없으면 칸이 꺼진다). 해상도는 96dpi — 브라우저가 PNG를 제 픽셀 크기로 보이는 것에 맞춘 "실제 크기"이고, 크게 보이게 하거나 선명하게 하려면 원고에서 `{width=…}`를 준다. 확대하면 비트맵이라 거칠어진다. 이 칸을 끄거나 쪽 수가 줄면, 이 도구가 전에 만든 PNG(파일에 표지가 있다)만 지우고 **다른 PNG는 건드리지 않는다.** 그림 설명(`![…]` 안)은 HTML에서 `alt`가 되므로 적어 두는 것이 좋다. 이 PNG는 그림 들여오기 목록에는 보통 PNG로 나타난다.
-- **다시 편집**: 커서 줄의 그림 위에서 `Ctrl+Alt+Shift+J`(또는 우클릭 `조각 그림 편집…`). 옆에 `% ndhmdWriter jigsaw`(또는 `//`)로 시작하는 소스(`.tex` `.ly` `.asy` …)가 있는 PDF 그림일 때만 인식한다(여러 쪽 낱장 `foo-2.pdf`는 `foo.pdf` → `foo.tex`로 이어 인식). 아니면 "커서가 조각 그림 줄 위에 있지 않습니다 …"가 나온다. 버튼은 `재생성`이며 같은 이름으로 덮어쓰고 **원고는 건드리지 않는다.** 쪽 수가 바뀌면 상태 줄이 그 사실을 알린다.
+- **다시 편집**: 커서 줄의 그림 위에서 `Ctrl+Alt+Shift+J`(또는 우클릭 `조각 그림 편집…`). 옆에 `% ndhmdWriter jigsaw`(또는 `//`)로 시작하는 소스(`.tex` `.ly` `.asy` …)가 있는 PDF 그림일 때만 인식한다(여러 쪽 낱장 `foo-2.pdf`는 `foo.pdf` → `foo.tex`로 이어 인식). 아니면 "커서가 조각 그림 줄 위에 있지 않습니다 …"가 나온다. 버튼은 `재생성`이며 같은 이름으로 덮어쓰고 **원고는 건드리지 않는다.** 쪽 수가 바뀌면 상태 줄이 그 사실을 알린다. 열 수 없으면 이유를 알린다(0.21.22): 커서가 그림 줄이 아닐 때, 그림 파일이 없을 때, PDF가 아닐 때, 옆에 표지 있는 소스가 없을 때. 소스의 종류가 환경설정에 없으면 창은 열리되 그 사실을 알리고 `재생성`을 막는다. 사용자가 더한 종류의 확장자는 설정을 다시 읽어 알아보며, 등록에 없는 확장자라도 첫 줄에 표지가 있으면 조각 그림으로 본다.
 
 ## 간단 표 편집기 {#sec:table-editor}
 

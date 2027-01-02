@@ -24,12 +24,13 @@ from __future__ import annotations
 
 #: semver. 도움말(F1)에 그대로 보여준다. 수정이 있을 때마다 마지막
 #: 자리(patch)를 하나씩 올린다 — CHANGELOG.md 에 그 기록을 남긴다.
-__version__ = "0.21.21"
+__version__ = "0.21.23"
 
 from contextlib import contextmanager
 
 import configparser
 import glob
+import traceback
 import hashlib
 import unicodedata
 import json
@@ -12143,8 +12144,16 @@ class JigsawFigure:
         소스 첫 줄의 표지로 알아본다 — 사용자가 따로 둔 같은 이름의 파일은 건드리지 않는다."""
         if pdf.suffix.lower() != ".pdf":
             return None
-        for ext in cls.source_exts():
-            src = pdf.with_suffix(ext)
+        cands = [pdf.with_suffix(ext) for ext in cls.source_exts()]
+        # 등록된 확장자에 없어도(종류를 지웠거나 설정이 아직 안 읽힌 때) 표지가 있으면 조각 그림이다.
+        # 그래야 편집 창이 열려 "그 종류가 환경설정에 없다"고 알려 줄 수 있다.
+        try:
+            cands += [x for x in sorted(pdf.parent.glob(glob.escape(pdf.stem) + ".*"))
+                      if x.stem == pdf.stem and x not in cands
+                      and x.suffix.lower() not in (".pdf", ".png", ".svg", ".jpg")]
+        except OSError:
+            pass
+        for src in cands:
             try:
                 if src.is_file():
                     with open(src, encoding="utf-8") as f:
@@ -12810,8 +12819,11 @@ class JigsawDialog(QDialog):
             nat = JigsawFigure.parse_native(text)
             parsed = None if nat is None else ("", nat[2], nat[1], "standalone", nat[3])
         if parsed is None:
-            self.status.setText(f"{tex.name} 을(를) 읽지 못했습니다"
-                                + (f" (종류 '{kid}' 이(가) 환경설정에 없습니다)." if kid != "latex" else "."))
+            if kid != "latex" and kid not in self._kinds:
+                self.status.setText(_T("종류 '{}' 이(가) 환경설정에 없습니다. [환경설정 ▶ 컴파일·도구 ▶ 조각 그림 종류]를 "
+                                       "확인하세요.").format(kid))
+            else:
+                self.status.setText(f"{tex.name} 을(를) 읽지 못했습니다.")
             self.save_btn.setEnabled(False)
             return
         i = self.kind_combo.findData(kid)
@@ -13148,7 +13160,18 @@ class JigsawDialog(QDialog):
         which = "프리앰블" if self._last_edit is self.pre_edit else "그림 코드"
         return f"조각 그림 ‘{self.name_edit.text() or '이름 없음'}’ — {which}"
 
+    def done(self, r):
+        # Esc 는 closeEvent 를 거치지 않는다. 여기서 치우지 않으면 닫힌 창이 목록에 남아
+        # 같은 그림을 다시 편집할 때 아무 일도 일어나지 않는다.
+        self._release()
+        super().done(r)
+
     def closeEvent(self, event):
+        self._release()
+        super().closeEvent(event)
+
+    def _release(self):
+        """창이 닫힐 때 치우기. 두 번 불려도 된다."""
         if getattr(self._win, "_active_jigsaw", None) is self:
             self._win._active_jigsaw = None
         if self._worker is not None:
@@ -13157,7 +13180,6 @@ class JigsawDialog(QDialog):
         dialogs = getattr(self._win, "_jigsaw_dialogs", None)
         if dialogs is not None and self in dialogs:
             dialogs.remove(self)
-        super().closeEvent(event)
 
 
 def rgb_to_cmyk(r: float, g: float, b: float):
@@ -29676,6 +29698,8 @@ class MainWindow(QMainWindow):
         """커서가 놓인 줄의 그림 중 조각 그림(옆에 도구가 만든 .tex 가 있는
         PDF — 여러 쪽 그림의 낱장 foo-2.pdf 포함)이면 그 .tex 경로. 한 줄에
         그림이 여럿이면 커서가 걸친 것."""
+        self._settings.sync()              # 다른 창에서 더한 종류도 알아보게
+        JigsawFigure.use_kinds(jigsaw_kinds(self.prefs.jigsaw_kinds_json()))
         cur = self.editor.textCursor()
         line = cur.block().text()
         col = cur.positionInBlock()
@@ -29692,33 +29716,59 @@ class MainWindow(QMainWindow):
     def jigsaw_insert_target(self):
         """열려 있는 조각 그림 창 중 가장 최근에 쓴 것과 그 입력칸. 없으면 None."""
         dlg = getattr(self, "_active_jigsaw", None)
-        dialogs = getattr(self, "_jigsaw_dialogs", [])
-        if dlg is None or dlg not in dialogs or not dlg.isVisible():
+        dialogs = self._live_jigsaw_dialogs()
+        if dlg is None or dlg not in dialogs:
             return None
         return dlg
+
+    def _live_jigsaw_dialogs(self) -> list:
+        """지금 화면에 있는 조각 그림 창들. 어떤 길로 닫혔든(Esc·단추·플랫폼의 닫기) 사라졌거나
+        숨은 창은 여기서 걸러 낸다 — 남아 있으면 같은 그림의 편집이 아무 반응 없이 끝난다."""
+        import shiboken6
+        dialogs = self.__dict__.setdefault("_jigsaw_dialogs", [])
+        dialogs[:] = [d for d in dialogs if shiboken6.isValid(d) and d.isVisible()]
+        return dialogs
 
     def open_jigsaw_dialog(self, tex: Path = None):
         if not self.workspace or self._path is None:
             QMessageBox.information(self, "조각 그림", "작업공간에서 파일을 먼저 열어 주세요.")
             return
-        dialogs = self.__dict__.setdefault("_jigsaw_dialogs", [])
+        dialogs = self._live_jigsaw_dialogs()
         if tex is not None:
             for d in dialogs:
                 if d._edit_tex is not None and d._edit_tex == tex:
                     d.show()
                     d.raise_()
                     return
-        dlg = JigsawDialog(self, tex)
+        try:
+            dlg = JigsawDialog(self, tex)
+        except Exception as e:             # 창 만들기가 실패하면 아무 표시도 없이 끝나지 않게
+            traceback.print_exc()
+            QMessageBox.warning(self, "조각 그림",
+                                _T("조각 그림 창을 열지 못했습니다: {}").format(f"{type(e).__name__}: {e}"))
+            return
         dialogs.append(dlg)
         dlg.show()
         dlg.raise_()
 
+    def _jigsaw_why_not(self) -> str:
+        """커서 줄의 그림을 조각 그림으로 열 수 없는 까닭."""
+        found = list(FIGURE_RE.finditer(self.editor.textCursor().block().text()))
+        if not found:
+            return _T("커서가 그림 줄 ![](이름.pdf) 위에 있지 않습니다.")
+        name = found[0].group(2)
+        path = self._resolve_image(name)
+        if path is None or not path.is_file():
+            return _T("그림 파일을 찾지 못했습니다: {}").format(name)
+        if path.suffix.lower() != ".pdf":
+            return _T("조각 그림은 PDF 로 넣은 그림만 편집할 수 있습니다: {}").format(name)
+        return _T("{} 옆에 조각 그림 도구가 만든 소스 파일이 없습니다. 소스는 PDF 와 같은 폴더에 같은 "
+                  "이름으로 있어야 하고, 첫 줄에 'ndhmdWriter jigsaw' 표지가 있어야 합니다.").format(path.name)
+
     def edit_jigsaw_at_cursor(self):
         tex = self.jigsaw_target_at_cursor()
         if tex is None:
-            self.statusBar().showMessage(
-                "커서가 조각 그림 줄 위에 있지 않습니다 "
-                "(옆에 조각 그림 도구가 만든 .tex 가 있는 PDF 그림이어야 합니다).", 5000)
+            QMessageBox.information(self, "조각 그림", self._jigsaw_why_not())
             return
         self.open_jigsaw_dialog(tex)
 
@@ -32497,6 +32547,12 @@ _EN = {
     'CJK 낫표(『』 「」)': 'CJK corner brackets (『』 「」)',
     '프랑스식 기메(«» ‹›)': 'French guillemets («» ‹›)',
     '작업공간 전환': 'Switch workspace',
+    "종류 '{}' 이(가) 환경설정에 없습니다. [환경설정 ▶ 컴파일·도구 ▶ 조각 그림 종류]를 확인하세요.": "Kind '{0}' is not in the settings. Check [Preferences ▶ Compile·Tools ▶ Fragment figure kinds].",
+    '조각 그림 창을 열지 못했습니다: {}': 'Could not open the snippet figure window: {0}',
+    '커서가 그림 줄 ![](이름.pdf) 위에 있지 않습니다.': 'The cursor is not on a figure line ![](name.pdf).',
+    '그림 파일을 찾지 못했습니다: {}': 'Figure file not found: {0}',
+    '조각 그림은 PDF 로 넣은 그림만 편집할 수 있습니다: {}': 'Only figures inserted as PDF can be edited as snippet figures: {0}',
+    "{} 옆에 조각 그림 도구가 만든 소스 파일이 없습니다. 소스는 PDF 와 같은 폴더에 같은 이름으로 있어야 하고, 첫 줄에 'ndhmdWriter jigsaw' 표지가 있어야 합니다.": "There is no source file made by the snippet figure tool next to {0}. The source must be in the same folder with the same name as the PDF, and its first line must carry the 'ndhmdWriter jigsaw' mark.",
     '원고가 읽는 표 파일(클릭: 훑어보기) — {}': 'Table file read by the manuscript (click to preview) — {0}',
     '원고가 읽는 표 파일 — {}': 'Table file read by the manuscript — {0}',
     '엑셀로 열기(기본 프로그램)': 'Open in Excel (default app)',
