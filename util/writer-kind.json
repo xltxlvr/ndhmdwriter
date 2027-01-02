@@ -1,0 +1,4 @@
+[{"id": "chart", "label": "차트", "ext": ".chart", "comment": "#",
+  "steps": [["python3", "/경로/ndh-chart.py", "{src}", "{stem}.pdf"]],
+  "outputs": ["{stem}.pdf"], "crop": "none", "timeout": 90,
+  "template": "type: pie\nunit: 명\n사과, 40\n배, 30\n포도, 18\n"}]
